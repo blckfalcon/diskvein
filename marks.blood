@@ -1,0 +1,111 @@
+namespace diskvein
+
+@derive(Eq, Show)
+pub struct Mark {
+    pub path: str
+    pub bytes: u64
+    pub files: u64
+    pub is_dir: bool
+    pub on_volume: bool = false
+}
+
+pub fn mark_index(marks: [Mark], path: str) -> Option<u64> {
+    let target = std.path.normalize(path)
+    for i in 0..marks.len() {
+        if std.path.normalize(marks[i].path) == target { return .Some(i) }
+    }
+    .None
+}
+
+pub fn is_marked(marks: [Mark], path: str) -> bool {
+    mark_index(marks, path) is .Some(_)
+}
+
+pub fn is_covered(marks: [Mark], path: str) -> bool {
+    for m in marks {
+        if m.is_dir && path_strictly_within(path, m.path) { return true }
+    }
+    false
+}
+
+pub fn mark_node(tree: Tree, node: u64, on_volume: bool) -> Option<Mark> {
+    if node >= tree.nodes.len() { return .None }
+    let path = node_path(tree, node) ?? return .None
+    let n = tree.nodes[node]
+    .Some(Mark {
+        path
+        bytes: n.bytes
+        files: n.files
+        is_dir: n.kind == .Dir
+        on_volume
+    })
+}
+
+pub fn toggle_mark(mut marks: Vec<Mark>, target: Mark) -> bool {
+    let target_path = std.path.normalize(target.path)
+    if mark_index(marks, target_path) is .Some(ix) {
+        let _ = marks.remove(ix) ?? Mark { path: "", bytes: 0, files: 0, is_dir: false }
+        return false
+    }
+    if is_covered(marks, target_path) { return false }
+    if target.is_dir {
+        let i = marks.len()
+        while i > 0u64 {
+            i -= 1u64
+            if path_strictly_within(marks[i].path, target_path) {
+                let _ = marks.remove(i) ?? Mark { path: "", bytes: 0, files: 0, is_dir: false }
+            }
+        }
+    }
+    marks.push(Mark {
+        path: target_path
+        bytes: target.bytes
+        files: target.files
+        is_dir: target.is_dir
+        on_volume: target.on_volume
+    })
+    true
+}
+
+pub fn clear_marks(mut marks: Vec<Mark>) {
+    marks.clear()
+}
+
+pub fn refresh_marks(mut marks: Vec<Mark>, tree: Tree) {
+    let i = marks.len()
+    while i > 0u64 {
+        i -= 1u64
+        let path = marks[i].path.clone()
+        if resolve_path(tree, path) is .Some(node) {
+            let n = tree.nodes[node]
+            marks[i].bytes = n.bytes
+            marks[i].files = n.files
+            marks[i].is_dir = n.kind == .Dir
+        } else {
+            let _ = marks.remove(i) ?? Mark { path: "", bytes: 0, files: 0, is_dir: false }
+        }
+    }
+}
+
+pub fn mark_totals(marks: [Mark]) -> (u64, u64, u64) {
+    let bytes: u64 = 0
+    let files: u64 = 0
+    for m in marks {
+        bytes += m.bytes
+        files += m.files
+    }
+    (bytes, files, marks.len())
+}
+
+pub fn mark_projection(marks: [Mark]) -> (u64, u64) {
+    let reclaim: u64 = 0
+    let foreign: u64 = 0
+    for m in marks {
+        if m.on_volume { reclaim += m.bytes } else { foreign += m.bytes }
+    }
+    (reclaim, foreign)
+}
+
+pub fn projected_free(free: u64, reclaim: u64) -> u64 {
+    std.u64.saturating_sub(free, reclaim)
+}

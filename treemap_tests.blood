@@ -59,6 +59,30 @@ test "squarify survives degenerate input" {
     for r in rects { assert r.area() < 0.01 }
 }
 
+test "hit returns the deepest tile and empty space is None" {
+    let rect = Rect { x: 10.0, y: 20.0, w: 30.0, h: 40.0 }
+    assert rect.contains(10.0, 20.0)
+    assert rect.contains(39.9, 59.9)
+    assert !rect.contains(40.0, 20.0)
+    assert !rect.contains(10.0, 60.0)
+
+    let t = sample_tree()
+    let area = Rect { x: 0.0, y: 0.0, w: 800.0, h: 500.0 }
+    let tiles = layout(t, 0, area, LayoutOptions {})
+    let inner = tiles[2]
+    let center_x = inner.rect.x + inner.rect.w * 0.5
+    let center_y = inner.rect.y + inner.rect.h * 0.5
+    let found = hit(tiles, center_x, center_y) ?? Tile {
+        node: NO_NODE, others: false, others_count: 0,
+        rect: Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, depth: 0, header: .None
+    }
+    assert found.node == inner.node && found.depth == inner.depth
+
+    let empty = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert hit([Tile { node: 1, others: false, others_count: 0, rect: empty, depth: 0, header: .None }], 1.0, 1.0) is .None
+    assert hit(tiles, 900.0, 900.0) is .None
+}
+
 test "layout nests children inside their parent and keeps headers" {
     let t = sample_tree()
     let area = Rect { x: 0.0, y: 0.0, w: 800.0, h: 500.0 }

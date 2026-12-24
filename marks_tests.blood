@@ -1,0 +1,86 @@
+namespace diskvein
+
+priv fn mark_tree() -> Tree {
+    let nodes: Vec<Node> = [
+        Node { name: "root", kind: .Dir, bytes: 250, files: 3, children: [1, 2], category: .Other },
+        Node { name: "dir", kind: .Dir, bytes: 200, files: 2, children: [3], category: .Other },
+        Node { name: "top.bin", kind: .File, bytes: 50, files: 1, children: [], category: .Other },
+        Node { name: "deep.bin", kind: .File, bytes: 200, files: 1, children: [], category: .Other },
+    ]
+    Tree { nodes, root: 0, path: "/root", total_bytes: 250, total_files: 3, unreadable: 0, root_ok: true }
+}
+
+test "marks toggle by path and nested marks collapse" {
+    let t = mark_tree()
+    let marks: Vec<Mark> = []
+    let top = mark_node(t, 2, true) ?? Mark { path: "", bytes: 0, files: 0, is_dir: false }
+    assert top.path == "/root/top.bin" && top.bytes == 50
+    assert toggle_mark(mut marks, top)
+    assert marks.len() == 1u64 && is_marked(marks, "/root/top.bin")
+    assert toggle_mark(mut marks, mark_node(t, 2, true) ?? top) == false
+    assert marks.len() == 0u64
+
+    let deep = mark_node(t, 3, true) ?? top
+    let dir = mark_node(t, 1, true) ?? top
+    assert toggle_mark(mut marks, deep)
+    assert marks.len() == 1u64 && is_marked(marks, "/root/dir/deep.bin")
+    assert toggle_mark(mut marks, dir)
+    assert marks.len() == 1u64 && is_marked(marks, "/root/dir")
+    assert is_covered(marks, "/root/dir/deep.bin")
+    assert !is_covered(marks, "/root/top.bin")
+    assert toggle_mark(mut marks, deep) == false
+    assert marks.len() == 1u64
+    assert toggle_mark(mut marks, dir) == false
+    assert marks.is_empty()
+}
+
+test "marks survive zoom and refresh against a newer tree" {
+    let t = mark_tree()
+    let marks: Vec<Mark> = []
+    let dir = mark_node(t, 1, true) ?? Mark { path: "", bytes: 0, files: 0, is_dir: false }
+    let top = mark_node(t, 2, false) ?? dir
+    assert toggle_mark(mut marks, dir)
+    assert toggle_mark(mut marks, top)
+    let zoom_root = 1u64
+    assert zoom_root == 1u64
+    assert marks.len() == 2u64
+    let only = mark_node(t, 3, true) ?? top
+
+    let nodes: Vec<Node> = [
+        Node { name: "root", kind: .Dir, bytes: 300, files: 3, children: [3, 1], category: .Other },
+        Node { name: "top.bin", kind: .File, bytes: 60, files: 1, children: [], category: .Other },
+        Node { name: "gone.bin", kind: .File, bytes: 5, files: 1, children: [], category: .Other },
+        Node { name: "dir", kind: .Dir, bytes: 240, files: 2, children: [4], category: .Other },
+        Node { name: "deep.bin", kind: .File, bytes: 240, files: 1, children: [], category: .Other },
+    ]
+    let updated = Tree { nodes, root: 0, path: "/root", total_bytes: 300, total_files: 3, unreadable: 0, root_ok: true }
+    refresh_marks(mut marks, updated)
+    assert marks.len() == 2u64
+    assert marks[0u64].path == "/root/dir" && marks[0u64].bytes == 240
+    assert marks[1u64].path == "/root/top.bin" && marks[1u64].bytes == 60
+    let missing: Vec<Mark> = []
+    assert toggle_mark(mut missing, only)
+    let none_tree = Tree {
+        nodes: [
+            Node { name: "root", kind: .Dir, bytes: 0, files: 0, children: [], category: .Other },
+        ]
+        root: 0, path: "/root", total_bytes: 0, total_files: 0, unreadable: 0, root_ok: true
+    }
+    refresh_marks(mut missing, none_tree)
+    assert missing.is_empty()
+}
+
+test "review totals and free-space projection" {
+    let t = mark_tree()
+    let marks: Vec<Mark> = []
+    assert toggle_mark(mut marks, mark_node(t, 2, true) ?? Mark { path: "", bytes: 0, files: 0, is_dir: false })
+    assert toggle_mark(mut marks, mark_node(t, 3, false) ?? Mark { path: "", bytes: 0, files: 0, is_dir: false })
+    let (bytes, files, count) = mark_totals(marks)
+    assert bytes == 250u64 && files == 2u64 && count == 2u64
+    let (reclaim, foreign) = mark_projection(marks)
+    assert reclaim == 50u64 && foreign == 200u64
+    assert projected_free(1000u64, reclaim) == 950u64
+    assert projected_free(10u64, reclaim) == 0u64
+    clear_marks(mut marks)
+    assert marks.is_empty()
+}

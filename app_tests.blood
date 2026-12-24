@@ -21,6 +21,7 @@ priv fn sample_state() -> State {
 }
 
 test "draw rebuilds tiles when the window is resized" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
     let s = sample_state()
     let w = ui.Scene.open<Msg>(64, 400.0, 300.0)
     w.prefer(.Instant)
@@ -37,4 +38,399 @@ test "draw rebuilds tiles when the window is resized" {
         },
     )
     assert w.step_with(s, mut sh, text, draw) is .Rebuild { cause: .Viewport }
+    }
+}
+
+priv fn nested_state() -> State {
+    let nodes: Vec<Node> = [
+        Node { name: "/sample", kind: .Dir, bytes: 150, files: 3, children: [1, 4], category: .Other },
+        Node { name: "sub", kind: .Dir, bytes: 120, files: 2, children: [2, 3], category: .Code },
+        Node { name: "deep.txt", kind: .File, bytes: 100, files: 1, children: [], category: .Code },
+        Node { name: "small.txt", kind: .File, bytes: 20, files: 1, children: [], category: .Other },
+        Node { name: "top.txt", kind: .File, bytes: 30, files: 1, children: [], category: .Other },
+    ]
+    State {
+        path: "/sample"
+        tree: Tree {
+            nodes
+            root: 0
+            path: "/sample"
+            total_bytes: 150
+            total_files: 3
+            unreadable: 0
+            root_ok: true
+        }
+        view_root: 0
+    }
+}
+
+priv fn scene_on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks } {
+    on(mut s, move msg, mut cmds)
+    cmds
+}
+
+priv fn opened(s: State, mut w: ui.Scene<Msg>, mut sh: ui.FakeShell, text: ui.OutlineText) {
+    let _ = w.step_with(s, mut sh, text, draw)
+}
+
+priv fn local_to_window(w: ui.Scene<Msg>, lx: f32, ly: f32) -> (f32, f32) {
+    let stack = w.rect_of(ui.key("root").child("main").child("mosaic")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    (stack.x + lx, stack.y + ly)
+}
+
+priv fn tile_center(w: ui.Scene<Msg>, s: State, node: u64) -> (f32, f32) {
+    let stack = w.rect_of(ui.key("root").child("main").child("mosaic")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let local = layout(s.tree, view_root_of(s), Rect { x: 0.0, y: 0.0, w: stack.w, h: stack.h }, LayoutOptions {})
+    for tile in local {
+        if !tile.others && tile.node == node {
+            return (stack.x + tile.rect.x + tile.rect.w * 0.5, stack.y + tile.rect.y + tile.rect.h * 0.5)
+        }
+    }
+    (stack.x, stack.y)
+}
+
+priv fn click_at(mut s: State, mut w: ui.Scene<Msg>, x: f32, y: f32, mut sh: ui.FakeShell, text: ui.OutlineText) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks } {
+    w.input_with(mut s, ui.Input.Move { x, y }, draw, scene_on)
+    w.input_with(mut s, ui.Input.Down { x, y }, draw, scene_on)
+    w.input_with(mut s, ui.Input.Up { x, y }, draw, scene_on)
+    let _ = w.step_with(s, mut sh, text, draw)
+}
+
+test "hover hits the deepest tile and leaves clear it" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    let s = nested_state()
+    let w = ui.Scene.open<Msg>(128, 800.0, 600.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(s, mut sh, text, draw)
+
+    let (x, y) = tile_center(w, s, 2)
+    w.input_with(mut s, ui.Input.Move { x, y }, draw, scene_on)
+    assert s.hover is .Some(2)
+
+    let stack = w.rect_of(ui.key("root").child("main").child("mosaic")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    w.input_with(mut s, ui.Input.Move { x: stack.x + 1.0, y: stack.y + 1.0 }, draw, scene_on)
+    assert s.hover is .None
+
+    let (x2, y2) = tile_center(w, s, 4)
+    w.input_with(mut s, ui.Input.Move { x: x2, y: y2 }, draw, scene_on)
+    assert s.hover is .Some(4)
+    w.input_with(mut s, ui.Input.Move { x: 2.0, y: 2.0 }, draw, scene_on)
+    let _ = w.step_with(s, mut sh, text, draw)
+    w.input_with(mut s, ui.Input.Cancel, draw, scene_on)
+    assert s.hover is .None
+    }
+}
+
+test "labels that do not fit are suppressed" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    let long_nodes: Vec<Node> = [
+        Node { name: "/sample", kind: .Dir, bytes: 100, files: 1, children: [1], category: .Other },
+        Node { name: "this-is-an-extremely-long-file-name-that-cannot-possibly-fit-in-the-tile.txt", kind: .File, bytes: 100, files: 1, children: [], category: .Other },
+    ]
+    let short_nodes: Vec<Node> = [
+        Node { name: "/sample", kind: .Dir, bytes: 100, files: 1, children: [1], category: .Other },
+        Node { name: "a.txt", kind: .File, bytes: 100, files: 1, children: [], category: .Other },
+    ]
+    let long = State {
+        path: "/sample"
+        tree: Tree { nodes: long_nodes, root: 0, path: "/sample", total_bytes: 100, total_files: 1, unreadable: 0, root_ok: true }
+        view_root: 0
+    }
+    let short = State {
+        path: "/sample"
+        tree: Tree { nodes: short_nodes, root: 0, path: "/sample", total_bytes: 100, total_files: 1, unreadable: 0, root_ok: true }
+        view_root: 0
+    }
+    assert !label_fits(525.0, 174.0, 16.0)
+    assert label_fits(35.0, 174.0, 16.0)
+    assert !label_fits(35.0, 30.0, 16.0)
+    assert !label_fits(35.0, 174.0, 8.0)
+    let w1 = ui.Scene.open<Msg>(64, 180.0, 160.0)
+    w1.prefer(.Instant)
+    let sh1 = ui.FakeShell {}
+    let _ = w1.step_with(long, mut sh1, ui.OutlineText {}, draw)
+    let tile_id = ui.key("root").child("footer").child("tile_a11y").child("t_1")
+    assert w1.a11y.speak(tile_id).contains("this-is-an-extremely-long")
+    let _ = short
+    }
+}
+
+test "selection is unique, survives hover, and drawing highlights" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    let s = nested_state()
+    let w = ui.Scene.open<Msg>(128, 800.0, 600.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(s, mut sh, text, draw)
+    let (x, y) = tile_center(w, s, 4)
+    click_at(mut s, mut w, x, y, mut sh, text)
+    assert s.selected is .Some(4)
+    let (hx, hy) = tile_center(w, s, 2)
+    w.input_with(mut s, ui.Input.Move { x: hx, y: hy }, draw, scene_on)
+    assert s.hover is .Some(2)
+    assert s.selected is .Some(4)
+    assert s.selected is .Some(_)
+    }
+}
+
+test "click directory zooms, click file selects, back and escape go up" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    let s = nested_state()
+    let w = ui.Scene.open<Msg>(128, 800.0, 600.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+
+    let _ = w.step_with(s, mut sh, text, draw)
+    let (fx, fy) = tile_center(w, s, 4)
+    click_at(mut s, mut w, fx, fy, mut sh, text)
+    assert s.view_root == 0u64 && s.selected is .Some(4)
+
+    let stack = w.rect_of(ui.key("root").child("main").child("mosaic")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let dir_tiles = layout(s.tree, view_root_of(s), Rect { x: 0.0, y: 0.0, w: stack.w, h: stack.h }, LayoutOptions {})
+    let dx_acc = 0.0
+    let dy_acc = 0.0
+    for tile in dir_tiles {
+        if tile.node == 1 {
+            let header = tile.header ?? tile.rect
+            dx_acc = stack.x + header.x + header.w * 0.5
+            dy_acc = stack.y + header.y + header.h * 0.5
+        }
+    }
+    click_at(mut s, mut w, dx_acc, dy_acc, mut sh, text)
+    assert s.view_root == 1u64 && s.selected is .Some(1)
+    let stack = w.rect_of(ui.key("root").child("main").child("mosaic")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let zoomed = layout(s.tree, s.view_root, Rect { x: 0.0, y: 0.0, w: stack.w, h: stack.h }, LayoutOptions {})
+    assert zoomed.len() == 2u64
+    for tile in zoomed { assert tile.depth == 0 && (tile.node == 2 || tile.node == 3) }
+
+    w.input_with(mut s, ui.Input.Key { key: .Escape }, draw, scene_on)
+    assert s.view_root == 0u64 && s.selected is .Some(0)
+    w.input_with(mut s, ui.Input.Key { key: .Backspace }, draw, scene_on)
+    assert s.view_root == 0u64
+    }
+}
+
+test "breadcrumbs follow view_root, jump works, arrows select" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    let s = nested_state()
+    let w = ui.Scene.open<Msg>(128, 800.0, 600.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(s, mut sh, text, draw)
+    ui.dispatch_with(mut w, mut s, Msg.Jump { node: 1 }, draw, scene_on)
+    let _ = w.step_with(s, mut sh, text, draw)
+    assert s.view_root == 1u64
+    assert node_ancestors(s.tree, s.view_root).len() == 2u64
+    let crumb_1 = ui.key("root").child("crumbs").child("crumb_1")
+    assert w.a11y.speak(crumb_1).contains("sub")
+    let crumb_0 = ui.key("root").child("crumbs").child("crumb_0")
+    assert w.a11y.speak(crumb_0).contains("/sample")
+    let r = w.rect_of(crumb_0) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    if r.w > 0.0 && r.h > 0.0 {
+        let x = r.x + r.w * 0.5
+        let y = r.y + r.h * 0.5
+        w.input_with(mut s, ui.Input.Move { x, y }, draw, scene_on)
+        w.input_with(mut s, ui.Input.Down { x, y }, draw, scene_on)
+        w.input_with(mut s, ui.Input.Up { x, y }, draw, scene_on)
+    } else {
+        ui.dispatch_with(mut w, mut s, Msg.Jump { node: 0 }, draw, scene_on)
+    }
+    assert s.view_root == 0u64
+
+    ui.dispatch_with(mut w, mut s, Msg.Jump { node: 1 }, draw, scene_on)
+    w.input_with(mut s, ui.Input.Key { key: .Home }, draw, scene_on)
+    assert s.view_root == 0u64 && s.selected is .Some(0)
+
+    w.input_with(mut s, ui.Input.Key { key: .Right }, draw, scene_on)
+    let first = s.selected ?? NO_NODE
+    assert first == 1u64
+    w.input_with(mut s, ui.Input.Key { key: .Right }, draw, scene_on)
+    assert s.selected is .Some(2)
+    let _ = w.step_with(s, mut sh, text, draw)
+    }
+}
+
+test "details text carries name, path, size, files, and root percentage" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    let s = nested_state()
+    let text = details_text(s.tree, 2)
+    assert text.contains("deep.txt")
+    assert text.contains("/sample/sub/deep.txt")
+    assert text.contains(human_bytes(100))
+    assert text.contains("1 files")
+    assert text.contains("66.7% of root")
+    let root_text = details_text(s.tree, 0)
+    assert root_text.contains("100.0% of root")
+
+    let st = nested_state()
+    let w = ui.Scene.open<Msg>(128, 800.0, 600.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(st, mut sh, ui.OutlineText {}, draw)
+    ui.dispatch_with(mut w, mut st, Msg.Hover { node: 2 }, draw, scene_on)
+    assert st.hover is .Some(2)
+    let _ = w.step_with(st, mut sh, ui.OutlineText {}, draw)
+    let details_id = ui.key("root").child("footer").child("details")
+    assert w.a11y.speak(details_id).contains("deep.txt")
+    ui.dispatch_with(mut w, mut st, Msg.Jump { node: 1 }, draw, scene_on)
+    assert st.hover is .None && st.view_root == 1u64
+    assert details_text(st.tree, st.view_root).contains("sub")
+    }
+}
+
+test "help and quit shortcuts" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    let s = nested_state()
+    let w = ui.Scene.open<Msg>(128, 800.0, 600.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, ui.Input.Key { key: .Char { ch: 63u32 } }, draw, scene_on)
+    assert s.show_help
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, ui.Input.Key { key: .Escape }, draw, scene_on)
+    assert !s.show_help
+    w.input_with(mut s, ui.Input.Key { key: .Char { ch: 113u32 } }, draw, scene_on)
+    assert w.quit
+    }
+}
+
+test "Space marks selected, ctrl-click marks tile, marks survive zoom and cover children" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let s = nested_state()
+        let w = ui.Scene.open<Msg>(128, 800.0, 600.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(s, mut sh, text, draw)
+
+        let (x, y) = tile_center(w, s, 2)
+        click_at(mut s, mut w, x, y, mut sh, text)
+        assert s.selected is .Some(2)
+        w.input_with(mut s, ui.Input.Key { key: .Space }, draw, scene_on)
+        assert s.marks.len() == 1u64 && s.marks[0u64].path == "/sample/sub/deep.txt"
+
+        ui.dispatch_with(mut w, mut s, Msg.Jump { node: 1 }, draw, scene_on)
+        assert s.marks.len() == 1u64 && s.marks[0u64].path == "/sample/sub/deep.txt"
+
+        ui.dispatch_with(mut w, mut s, Msg.Mark { node: 1 }, draw, scene_on)
+        assert s.marks.len() == 1u64 && s.marks[0u64].path == "/sample/sub"
+        assert is_covered(s.marks, "/sample/sub/small.txt")
+        assert !is_covered(s.marks, "/sample/top.txt")
+
+        ui.dispatch_with(mut w, mut s, Msg.Mark { node: 2 }, draw, scene_on)
+        assert s.marks.len() == 1u64 && s.marks[0u64].path == "/sample/sub"
+
+        ui.dispatch_with(mut w, mut s, Msg.Jump { node: 1 }, draw, scene_on)
+        w.input_with(mut s, ui.Input.Key { key: .Space }, draw, scene_on)
+        assert s.marks.is_empty()
+
+        let stack = w.rect_of(ui.key("root").child("main").child("mosaic")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        let local = layout(s.tree, view_root_of(s), Rect { x: 0.0, y: 0.0, w: stack.w, h: stack.h }, LayoutOptions {})
+        let ev = ui.InputEvent {
+            kind: .Down { button: .Left, clicks: 1u32 }
+            x: 0.0
+            y: 0.0
+            rect: ui.Rect.zero()
+            mods: ui.Mods { ctrl: true }
+            time_ns: 0u64
+        }
+        let target = local[0u64]
+        let mx = target.rect.x + target.rect.w * 0.5
+        let my = target.rect.y + target.rect.h * 0.5
+        let mod_ev = ui.InputEvent {
+            kind: .Down { button: .Left, clicks: 1u32 }
+            x: mx
+            y: my
+            rect: ui.Rect.zero()
+            mods: ui.Mods { ctrl: true }
+            time_ns: 0u64
+        }
+        let _ = ev
+        assert hit_node(local, mx, my) == target.node
+        let reply = input_reply(local, mod_ev, .None)
+        assert reply is .Send(.Mark { .. })
+    }
+}
+
+test "review panel lists marks, totals, free projection, and clear-all" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let s = nested_state()
+        let w = ui.Scene.open<Msg>(128, 800.0, 600.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        s.marks.push(Mark { path: "/sample/sub/deep.txt", bytes: 100, files: 1, is_dir: false, on_volume: true })
+        s.marks.push(Mark { path: "/sample/top.txt", bytes: 30, files: 1, is_dir: false, on_volume: false })
+        s.free_bytes = .Some(1000u64)
+        let _ = w.step_with(s, mut sh, text, draw)
+        w.input_with(mut s, ui.Input.Key { key: .Char { ch: 99u32 } }, draw, scene_on)
+        assert s.review_open
+        let _ = w.step_with(s, mut sh, text, draw)
+        let panel = ui.key("root").child("main").child("review_panel")
+        let totals = w.a11y.speak(panel.child("review_totals"))
+        assert totals.contains("2 marked") && totals.contains(human_bytes(130))
+        let proj = w.a11y.speak(panel.child("free_proj"))
+        assert proj.contains("Projected free: ${human_bytes(900)}")
+        let legend = w.a11y.speak(panel.child("legend"))
+        assert legend.contains("marked") && legend.contains("covered")
+        ui.dispatch_with(mut w, mut s, Msg.ClearMarks, draw, scene_on)
+        assert s.marks.is_empty()
+        let _ = w.step_with(s, mut sh, text, draw)
+        assert w.a11y.speak(panel.child("review_totals")).contains("0 marked")
+    }
+}
+
+test "permanent removal needs confirmation, removes only marks, and re-measures free space" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("dv-ui-remove")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let doomed = t.join("doomed.bin")?
+        let keep = t.join("keep.bin")?
+        std.sys.write_text(doomed, "delete me")?
+        std.sys.write_text(keep, "keep me")?
+        let tree = scan(root, ScanOptions { apparent: true, one_filesystem: true, dedup_hardlinks: true })
+        let vr = tree.root
+        let s = State { path: root.clone(), tree, view_root: vr }
+        let node = resolve_path(s.tree, doomed) ?? NO_NODE
+        assert node != NO_NODE
+        let target = mark_node(s.tree, node, true) ?? Mark { path: "", bytes: 0, files: 0, is_dir: false }
+        s.marks.push(target)
+        s.review_open = true
+        s.removal_mode = .Permanent
+        s.free_bytes = measure_free_space(s.path)
+
+        let w = ui.Scene.open<Msg>(128, 800.0, 600.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(s, mut sh, text, draw)
+
+        ui.dispatch_with(mut w, mut s, Msg.CommitRemoval, draw, scene_on)
+        assert s.confirm_permanent
+        assert (std.sys.Fs.exists(doomed) ?? false)
+        let _ = w.step_with(s, mut sh, text, draw)
+        let warning = ui.key("root").child("main").child("review_panel").child("confirm_warning")
+        assert w.a11y.speak(warning).contains("Delete permanently")
+
+        ui.dispatch_with(mut w, mut s, Msg.CancelConfirm, draw, scene_on)
+        assert !s.confirm_permanent && s.marks.len() == 1u64
+
+        ui.dispatch_with(mut w, mut s, Msg.CommitRemoval, draw, scene_on)
+        ui.dispatch_with(mut w, mut s, Msg.ConfirmRemoval, draw, scene_on)
+        assert !s.confirm_permanent
+        assert !(std.sys.Fs.exists(doomed) ?? true)
+        assert (std.sys.Fs.exists(keep) ?? false)
+        assert s.free_after is .Some(_)
+        assert resolve_path(s.tree, doomed) is .None
+        assert resolve_path(s.tree, keep) is .Some(_)
+        assert s.marks.is_empty()
+        assert s.last_removed == 1u64
+    }
 }

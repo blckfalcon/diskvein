@@ -1,91 +1,623 @@
 namespace diskvein
 
 @derive(Copy, Eq)
-pub enum Msg { Noop }
+pub enum Msg {
+    Noop
+    Hover { node: u64 }
+    Click { node: u64 }
+    Mark { node: u64 }
+    Jump { node: u64 }
+    Arrow { dir: Dir }
+    Up
+    Home
+    Escape
+    MarkSelected
+    ToggleHelp
+    Quit
+    Activate
+    OpenReview
+    CloseReview
+    ClearMarks
+    SetMode { mode: RemovalMode }
+    CommitRemoval
+    ConfirmRemoval
+    CancelConfirm
+    Rescan
+}
+
+@derive(Copy, Eq, Show)
+pub enum Dir { Left, Right, Up, Down }
 
 pub struct State {
     pub path: str
     pub tree: Tree
+    pub view_root: u64 = 0
+    pub hover: Option<u64> = .None
+    pub selected: Option<u64> = .None
+    pub show_help: bool = false
+    pub notice: str = ""
+    pub marks: Vec<Mark> = []
+    pub review_open: bool = false
+    pub removal_mode: RemovalMode = .Trash
+    pub confirm_permanent: bool = false
+    pub free_bytes: Option<u64> = .None
+    pub free_after: Option<u64> = .None
+    pub last_removed: u64 = 0
+    pub options: ScanOptions = ScanOptions { apparent: false, one_filesystem: true, dedup_hardlinks: true }
+}
+
+pub fn view_root_of(s: State) -> u64 {
+    if s.view_root < s.tree.nodes.len() { s.view_root } else { s.tree.root }
+}
+
+pub fn details_text(tree: Tree, node: u64) -> str {
+    if node >= tree.nodes.len() { return "" }
+    let n = tree.nodes[node]
+    let path = node_path(tree, node) ?? ""
+    let pct: f64 = if tree.total_bytes > 0 {
+        n.bytes.to_f64() * 100.0 / tree.total_bytes.to_f64()
+    } else { 0.0 }
+    "${n.name}  |  $path  |  ${human_bytes(n.bytes)}  |  ${human_count(n.files)} files  |  ${std.text.fmt_f64_fixed(pct, 1)}% of root"
 }
 
 pub fn draw(s: State, mut v: ui.View<Msg>) {
     let t = ui.Theme.dark()
     let bar_h: f32 = 40.0
+    let crumb_h: f32 = 28.0
+    let footer_h: f32 = 54.0
+    let help_h: f32 = if s.show_help { 92.0 } else { 0.0 }
     let vw = v.width()
     let vh = v.height()
-    let mosaic_h = if vh > bar_h { vh - bar_h } else { 0.0 }
-    let area = Rect { x: 0.0, y: 0.0, w: vw, h: mosaic_h }
-    let tiles = layout(s.tree, s.tree.root, area, LayoutOptions {})
+    let used_h = bar_h + crumb_h + footer_h + help_h
+    let mosaic_h = if vh > used_h { vh - used_h } else { 0.0 }
+    let panel_w: f32 = if s.review_open { 300.0 } else { 0.0 }
+    let mosaic_w = if vw > panel_w { vw - panel_w } else { 0.0 }
+    let vr = view_root_of(s)
+    let area = Rect { x: 0.0, y: 0.0, w: mosaic_w, h: mosaic_h }
+    let tiles = layout(s.tree, vr, area, LayoutOptions {})
 
-    let root_style = v.style(ui.Style { bg: .Some(t.bg) })
-    let bar_style = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(14.0, 10.0) })
-    let title_style = v.style(ui.Style {
+    let root_st = v.style(ui.Style { bg: .Some(t.bg) })
+    let bar_st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(14.0, 10.0) })
+    let crumb_st = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.xy(14.0, 3.0) })
+    let footer_st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(14.0, 8.0) })
+    let panel_st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.all(12.0) })
+    let title_st = v.style(ui.Style {
         color: .Some(t.text)
         font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
     })
-    let mosaic_style = v.style(ui.Style { bg: .Some(t.bg) })
+    let muted_st = v.style(ui.Style {
+        color: .Some(t.muted)
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+    })
+    let mosaic_st = v.style(ui.Style { bg: .Some(t.bg) })
     let label_font = ui.Font.sized(12.0, ui.FACE_MEDIUM)
     let label_color = ui.Color.srgb(232, 232, 236, 1.0)
+    let hover_ring = ui.Color.srgb(255, 255, 255, 0.9)
+    let select_ring = t.accent
+    let mark_ring = ui.Color.srgb(250, 190, 60, 0.95)
+    let covered_ring = ui.Color.srgb(150, 130, 80, 0.65)
 
-    let title = "${s.path}    ${human_bytes(s.tree.total_bytes)}    ${human_count(s.tree.total_files)} files"
-    v.col("root", ui.Box { h: .Fill, style: root_style }) { mut v =>
-        v.row("bar", ui.Box { h: .Fixed(bar_h), style: bar_style, align: .Center }) { mut v =>
-            v.text("title", title, title_style)
+    let marked_suffix = if s.marks.is_empty() { "" } else { "    ${s.marks.len()} marked" }
+    let title = "${s.path}    ${human_bytes(s.tree.total_bytes)}    ${human_count(s.tree.total_files)} files$marked_suffix"
+    let detail_node: Option<u64> = if s.hover is .Some(n) { .Some(n) }
+        else if s.selected is .Some(n) { .Some(n) }
+        else { .Some(vr) }
+    let details = if detail_node is .Some(n) { details_text(s.tree, n) } else { "" }
+
+    v.col("root", ui.Box { h: .Fill, style: root_st }) { mut v =>
+        v.row("bar", ui.Box { h: .Fixed(bar_h), style: bar_st, align: .Center }) { mut v =>
+            v.text("title", title, title_st)
         }
-        v.stack("mosaic", ui.Box { h: .Fill, style: mosaic_style }) { mut v =>
-            for tile in tiles {
-                if tile.others {
+        v.row("crumbs", ui.Box { h: .Fixed(crumb_h), style: crumb_st, align: .Center, gap: 4.0 }) { mut v =>
+            let chain = node_ancestors(s.tree, vr)
+            for i in 0..chain.len() {
+                let id = chain[i]
+                let label = "${s.tree.nodes[id].name} /"
+                let key = "crumb_${i}"
+                v.button(key, label, Msg.Jump { node: id })
+            }
+        }
+        if s.show_help {
+            v.col("help", ui.Box { h: .Fixed(help_h), style: footer_st, gap: 2.0 }) { mut v =>
+                v.text("help_keys", "? toggle help   q / Cmd+Q / Ctrl+Q quit   Esc / Backspace up   Home scan root", muted_st)
+                v.text("help_nav", "Arrows select tiles   Click directory to zoom   Click file to select   Enter open/confirm", muted_st)
+                v.text("help_mark", "Space marks selected   Ctrl/Cmd+click marks tile   c review   r rescan", muted_st)
+            }
+        }
+        v.row("main", ui.Box { h: .Fixed(mosaic_h) }) { mut v =>
+            v.stack("mosaic", ui.Box { w: .Fixed(mosaic_w), h: .Fixed(mosaic_h), style: mosaic_st }) { mut v =>
+                for tile in tiles {
+                    let fill = if tile.others {
+                        ui.Color.srgb(46, 49, 56, 1.0)
+                    } else {
+                        tile_fill(s.tree.nodes[tile.node].category, tile.depth, t.bg)
+                    }
                     let _ = v.paint_rect(ui.PaintRect {
                         at: ui.Rect.new(tile.rect.x, tile.rect.y, tile.rect.w, tile.rect.h)
-                        fill: ui.Color.srgb(46, 49, 56, 1.0)
+                        fill
                     })
-                } else {
-                    let cat = s.tree.nodes[tile.node].category
-                    let _ = v.paint_rect(ui.PaintRect {
-                        at: ui.Rect.new(tile.rect.x, tile.rect.y, tile.rect.w, tile.rect.h)
-                        fill: tile_fill(cat, tile.depth, t.bg)
-                    })
+                }
+                let has_marks = !s.marks.is_empty()
+                for tile in tiles {
+                    if tile.others { continue }
+                    if has_marks {
+                        let path = node_path(s.tree, tile.node) ?? ""
+                        if is_marked(s.marks, path) {
+                            let _ = v.paint_rect(ui.PaintRect {
+                                at: ui.Rect.new(tile.rect.x, tile.rect.y, tile.rect.w, tile.rect.h)
+                                fill: ui.Color.clear()
+                                border_w: 2.0
+                                border_color: mark_ring
+                            })
+                        } else if is_covered(s.marks, path) {
+                            let _ = v.paint_rect(ui.PaintRect {
+                                at: ui.Rect.new(tile.rect.x, tile.rect.y, tile.rect.w, tile.rect.h)
+                                fill: ui.Color.clear()
+                                border_w: 1.0
+                                border_color: covered_ring
+                            })
+                        }
+                    }
+                    if s.selected is .Some(sel) && sel == tile.node {
+                        let _ = v.paint_rect(ui.PaintRect {
+                            at: ui.Rect.new(tile.rect.x, tile.rect.y, tile.rect.w, tile.rect.h)
+                            fill: ui.Color.clear()
+                            border_w: 2.5
+                            border_color: select_ring
+                        })
+                    }
+                    if s.hover is .Some(hov) && hov == tile.node {
+                        let _ = v.paint_rect(ui.PaintRect {
+                            at: ui.Rect.new(tile.rect.x, tile.rect.y, tile.rect.w, tile.rect.h)
+                            fill: ui.Color.clear()
+                            border_w: 2.0
+                            border_color: hover_ring
+                        })
+                    }
+                }
+                for tile in tiles {
+                    if tile.others || tile.rect.w < 18.0 || tile.rect.h < 12.0 { continue }
+                    let node = s.tree.nodes[tile.node]
+                    let label = node.name.clone()
+                    if tile.rect.w >= 130.0 {
+                        label.push("  ")
+                        label.push(human_bytes_short(node.bytes))
+                    }
+                    let lx = tile.rect.x + 4.0
+                    let ly = tile.rect.y + 2.0
+                    let lw = tile.rect.w - 8.0
+                    let lh: f32 = 16.0
+                    if tile.header is .Some(h) {
+                        lx = h.x + 4.0
+                        ly = h.y + 2.0
+                        lw = h.w - 8.0
+                        lh = h.h - 4.0
+                    }
+                    let tw = v.measure_text(label, label_font)
+                    if label_fits(tw, lw, lh) {
+                        let _ = v.paint_text(label, ui.PaintText {
+                            at: ui.Rect.new(lx, ly, lw, lh)
+                            color: label_color
+                            font: label_font
+                        })
+                    }
                 }
             }
-            for tile in tiles {
-                if tile.others || tile.rect.w < 18.0 || tile.rect.h < 12.0 { continue }
-                let node = s.tree.nodes[tile.node]
-                let label = node.name.clone()
-                if tile.rect.w >= 130.0 {
-                    label.push("  ")
-                    label.push(human_bytes_short(node.bytes))
-                }
-                let lx = tile.rect.x + 4.0
-                let ly = tile.rect.y + 2.0
-                let lw = tile.rect.w - 8.0
-                let lh: f32 = 16.0
-                if tile.header is .Some(h) {
-                    lx = h.x + 4.0
-                    ly = h.y + 2.0
-                    lw = h.w - 8.0
-                    lh = h.h - 4.0
-                }
-                let tw = v.measure_text(label, label_font)
-                if tw <= lw && lh >= 10.0 {
-                    let _ = v.paint_text(label, ui.PaintText {
-                        at: ui.Rect.new(lx, ly, lw, lh)
-                        color: label_color
-                        font: label_font
-                    })
+            let hit_tiles = tiles.clone()
+            let current_hover = s.hover
+            v.on_input(|move e| input_reply(hit_tiles.view_of(), move e, current_hover))
+            if s.review_open {
+                draw_review_panel(mut v, s, panel_w, mosaic_h, panel_st, title_st, muted_st)
+            }
+        }
+        v.col("footer", ui.Box { h: .Fixed(footer_h), style: footer_st, gap: 2.0 }) { mut v =>
+            v.row("tile_a11y", ui.Box { w: .Fill, h: .Fixed(1.0) }) { mut v =>
+                for tile in tiles {
+                    if tile.others { continue }
+                    let node = s.tree.nodes[tile.node]
+                    let label = "${node.name}, ${human_bytes(node.bytes)}, ${human_count(node.files)} files"
+                    let key = "t_${tile.node}"
+                    let selected = s.selected is .Some(sel) && sel == tile.node
+                    v.rect(key, ui.Box { w: .Fixed(1.0), h: .Fixed(1.0) })
+                    v.on_click(Msg.Click { node: tile.node })
+                    v.describe(if selected { ui.SELECTED } else { 0u8 }, label)
                 }
             }
+            if details.is_empty() {
+                v.text("details", "No selection", muted_st)
+            } else {
+                v.text("details", details, muted_st)
+            }
+            if !s.notice.is_empty() {
+                v.text("notice", s.notice, muted_st)
+            }
+        }
+        v.key(.Escape, ui.Mods {}, Msg.Escape)
+        v.key(.Backspace, ui.Mods {}, Msg.Up)
+        v.key(.Home, ui.Mods {}, Msg.Home)
+        v.key(.Left, ui.Mods {}, Msg.Arrow { dir: .Left })
+        v.key(.Right, ui.Mods {}, Msg.Arrow { dir: .Right })
+        v.key(.Up, ui.Mods {}, Msg.Arrow { dir: .Up })
+        v.key(.Down, ui.Mods {}, Msg.Arrow { dir: .Down })
+        v.key(.Space, ui.Mods {}, Msg.MarkSelected)
+        v.key(.Enter, ui.Mods {}, Msg.Activate)
+        v.key(.Char { ch: 63u32 }, ui.Mods {}, Msg.ToggleHelp)
+        v.key(.Char { ch: 63u32 }, ui.Mods { shift: true }, Msg.ToggleHelp)
+        v.key(.Char { ch: 99u32 }, ui.Mods {}, Msg.OpenReview)
+        v.key(.Char { ch: 114u32 }, ui.Mods {}, Msg.Rescan)
+        v.key(.Char { ch: 112u32 }, ui.Mods {}, Msg.SetMode { mode: .Permanent })
+        v.key(.Char { ch: 116u32 }, ui.Mods {}, Msg.SetMode { mode: .Trash })
+        v.key(.Char { ch: 113u32 }, ui.Mods {}, Msg.Quit)
+        v.key(.Char { ch: 113u32 }, ui.Mods { cmd: true }, Msg.Quit)
+        v.key(.Char { ch: 113u32 }, ui.Mods { ctrl: true }, Msg.Quit)
+    }
+}
+
+priv fn draw_review_panel(mut v: ui.View<Msg>, s: State, w: f32, h: f32, panel_st: ui.StyleId, title_st: ui.StyleId, muted_st: ui.StyleId) {
+    v.col("review_panel", ui.Box { w: .Fixed(w), h: .Fixed(h), style: panel_st, gap: 4.0 }) { mut v =>
+        v.text("review_title", "Marked for removal", title_st)
+        let (total_bytes, total_files, count) = mark_totals(s.marks)
+        v.text("review_totals", "${count} marked  ${human_bytes(total_bytes)}  ${human_count(total_files)} files", muted_st)
+        let shown = if s.marks.len() > 12u64 { 12u64 } else { s.marks.len() }
+        for i in 0..shown {
+            let m = s.marks[i]
+            let line = "${m.path}  ${human_bytes(m.bytes)}"
+            let key = "mark_${i}"
+            v.text(key, line, muted_st)
+        }
+        if s.marks.len() > shown {
+            v.text("mark_more", "+ ${s.marks.len() - shown} more", muted_st)
+        }
+        let (reclaim, foreign) = mark_projection(s.marks)
+        if s.free_bytes is .Some(free) {
+            if s.free_after is .Some(after) {
+                v.text("free_after", "Free after removal: ${human_bytes(after)}", muted_st)
+            } else {
+                v.text("free_proj", "Free: ${human_bytes(free)}   Projected free: ${human_bytes(projected_free(free, reclaim))}", muted_st)
+            }
+        } else {
+            v.text("free_unknown", "Free space: not measured", muted_st)
+        }
+        if reclaim > 0u64 || foreign > 0u64 {
+            v.text("projection_detail", "Reclaimable: ${human_bytes(reclaim)}   other volumes: ${human_bytes(foreign)}", muted_st)
+        }
+        v.text("legend", "Legend: marked (amber)  covered (dim)", muted_st)
+        if s.confirm_permanent {
+            v.text("confirm_warning", "Delete permanently? This cannot be undone.", title_st)
+            v.button("confirm_delete", "Confirm delete", Msg.ConfirmRemoval)
+            v.button("cancel_delete", "Cancel", Msg.CancelConfirm)
+        } else {
+            v.row("modes", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+                v.button("mode_trash", "Trash", Msg.SetMode { mode: .Trash })
+                v.button("mode_permanent", "Permanent", Msg.SetMode { mode: .Permanent })
+            }
+            v.button("remove_marked", "Remove marked", Msg.CommitRemoval)
+            v.button("clear_marks", "Clear all", Msg.ClearMarks)
+        }
+        v.button("close_review", "Close", Msg.CloseReview)
+        if s.last_removed > 0u64 {
+            v.text("last_removed", "Removed ${s.last_removed} path(s)", muted_st)
         }
     }
 }
 
-pub fn on(mut _s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+pub fn input_reply(tiles: [Tile], move e: ui.InputEvent, current_hover: Option<u64>) -> ui.Reply<Msg> {
+    let x = e.x
+    let y = e.y
+    let kind = move e.kind
+    let mods = e.mods
+    match move kind {
+        .Move => {
+            let node = hit_node(tiles, x, y)
+            let next: Option<u64> = if node != NO_NODE { .Some(node) } else { .None }
+            if next == current_hover { .Pass } else { .Send(.Hover { node }) }
+        }
+        .Leave | .Cancel => {
+            if current_hover is .Some(_) { .Send(.Hover { node: NO_NODE }) } else { .Pass }
+        }
+        .Down { button: .Left, .. } => {
+            let node = hit_node(tiles, x, y)
+            if node != NO_NODE && (mods.cmd || mods.ctrl) {
+                .Send(.Mark { node })
+            } else {
+                .Send(.Click { node })
+            }
+        }
+        .Up { .. } => .Take
+        _ => .Pass
+    }
+}
+
+pub fn label_fits(text_width: f32, tile_width: f32, tile_height: f32) -> bool {
+    text_width <= tile_width && tile_height >= 10.0
+}
+
+pub fn hit_node(tiles: [Tile], x: f32, y: f32) -> u64 {
+    if hit(tiles, x, y) is .Some(tile) {
+        if tile.others { NO_NODE } else { tile.node }
+    } else {
+        NO_NODE
+    }
+}
+
+pub fn visible_nodes(tree: Tree, root: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    collect_visible(tree, root, 0, mut out)
+    out
+}
+
+priv fn collect_visible(tree: Tree, root: u64, depth: u32, mut out: Vec<u64>) {
+    if root >= tree.nodes.len() { return }
+    let ranked: Vec<(u64, u64)> = []
+    for child in tree.nodes[root].children {
+        let value = tree.nodes[child].bytes
+        if value > 0 { ranked.push((value, child)) }
+    }
+    if ranked.is_empty() { return }
+    ranked.sort_by { a, b => b.0.cmp(a.0) }
+    let kept = std.num.min<u64>(ranked.len(), 96)
+    for i in 0..kept {
+        let child = ranked[i].1
+        out.push(child)
+        if tree.nodes[child].kind == .Dir && depth + 1 < 4 {
+            collect_visible(tree, child, depth + 1, mut out)
+        }
+    }
+}
+
+pub fn navigate(tree: Tree, root: u64, current: Option<u64>, dir: Dir) -> Option<u64> {
+    let nodes = visible_nodes(tree, root)
+    if nodes.is_empty() { return .None }
+    let at = NO_NODE
+    if current is .Some(c) {
+        for i in 0..nodes.len() {
+            if nodes[i] == c { at = i; break }
+        }
+    }
+    if at == NO_NODE { return .Some(nodes[0]) }
+    match dir {
+        .Right | .Down => if at + 1u64 < nodes.len() { .Some(nodes[at + 1u64]) } else { .None }
+        .Left | .Up => if at > 0u64 { .Some(nodes[at - 1u64]) } else { .None }
+    }
+}
+
+priv fn toggle_node_mark(mut s: State, node: u64) needs { std.sys.Fs } {
+    if node == NO_NODE || node >= s.tree.nodes.len() { return }
+    if node == s.tree.root {
+        s.notice = "the scanned root cannot be marked"
+        return
+    }
+    let path = node_path(s.tree, node) ?? return
+    let on_vol = same_volume(s.path, path)
+    let target = mark_node(s.tree, node, on_vol) ?? return
+    let covered = is_covered(s.marks, target.path)
+    let ended_marked = toggle_mark(mut s.marks, target)
+    if covered {
+        s.notice = "covered by a marked directory"
+    } else if ended_marked {
+        s.notice = "marked $path"
+    } else {
+        s.notice = "unmarked $path"
+    }
+}
+
+priv fn rescan_state(mut s: State) needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
+    let vr_path = node_path(s.tree, view_root_of(s)) ?? s.path.clone()
+    let sel_path: Option<str> = if s.selected is .Some(n) { node_path(s.tree, n) } else { .None }
+    let fresh = scan(s.path, s.options)
+    if !fresh.root_ok {
+        s.notice = "rescan failed"
+        return
+    }
+    s.tree = fresh
+    s.view_root = resolve_path(s.tree, vr_path) ?? s.tree.root
+    if sel_path is .Some(p) {
+        s.selected = resolve_path(s.tree, p)
+    } else {
+        s.selected = .None
+    }
+    s.hover = .None
+    refresh_marks(mut s.marks, s.tree)
+    s.free_bytes = .None
+    s.free_after = .None
+    s.notice = "rescanned"
+}
+
+priv fn perform_removal(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks } {
+    if s.marks.is_empty() {
+        s.notice = "nothing is marked"
+        s.review_open = false
+        s.confirm_permanent = false
+        return
+    }
+    let home = current_home()
+    let mounts = current_mounts()
+    let plan = plan_removal_checked(s.marks, s.path, home, mounts)
+    let before = measure_free_space(s.path)
+    s.free_bytes = before
+    let trash_dir = if s.removal_mode is .Trash { trash_root() ?? "" } else { "" }
+    let outcome = remove_targets(plan, s.removal_mode, trash_dir)
+    s.last_removed = outcome.removed
+    if outcome.failed > 0u64 {
+        s.notice = "removed ${outcome.removed}, failed ${outcome.failed}: ${outcome.error}"
+    } else {
+        s.notice = "removed ${outcome.removed} path(s)"
+    }
+    let vr_path = node_path(s.tree, view_root_of(s)) ?? s.path.clone()
+    let fresh = scan(s.path, s.options)
+    if fresh.root_ok {
+        s.tree = fresh
+        s.view_root = resolve_path(s.tree, vr_path) ?? s.tree.root
+    }
+    s.selected = .Some(view_root_of(s))
+    s.hover = .None
+    refresh_marks(mut s.marks, s.tree)
+    s.free_after = measure_free_space(s.path)
+    s.confirm_permanent = false
+    if s.marks.is_empty() { s.review_open = false }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks } {
     match move msg {
         .Noop => {}
+        .Hover { node } => {
+            if node != NO_NODE && node < s.tree.nodes.len() {
+                s.hover = .Some(node)
+            } else {
+                s.hover = .None
+            }
+        }
+        .Click { node } => {
+            if node == NO_NODE || node >= s.tree.nodes.len() {
+                s.selected = .None
+            } else {
+                s.selected = .Some(node)
+                let n = s.tree.nodes[node]
+                if n.kind == .Dir && !n.children.is_empty() {
+                    s.view_root = node
+                    s.hover = .None
+                }
+            }
+        }
+        .Mark { node } => {
+            if !s.review_open && !s.confirm_permanent {
+                if node != NO_NODE && node < s.tree.nodes.len() {
+                    s.selected = .Some(node)
+                }
+                toggle_node_mark(mut s, node)
+            }
+        }
+        .Jump { node } => {
+            if !s.review_open && node < s.tree.nodes.len() {
+                s.view_root = node
+                s.selected = .Some(node)
+                s.hover = .None
+            }
+        }
+        .Arrow { dir } => {
+            if !s.review_open && !s.confirm_permanent {
+                let vr = view_root_of(s)
+                if navigate(s.tree, vr, s.selected, dir) is .Some(node) {
+                    s.selected = .Some(node)
+                    s.hover = .None
+                }
+            }
+        }
+        .Up => {
+            if !s.review_open && !s.confirm_permanent {
+                let vr = view_root_of(s)
+                if vr != s.tree.root {
+                    if node_parent(s.tree, vr) is .Some(parent) {
+                        s.view_root = parent
+                        s.selected = .Some(parent)
+                        s.hover = .None
+                    }
+                }
+            }
+        }
+        .Home => {
+            if !s.review_open && !s.confirm_permanent {
+                s.view_root = s.tree.root
+                s.selected = .Some(s.tree.root)
+                s.hover = .None
+            }
+        }
+        .Escape => {
+            if s.confirm_permanent {
+                s.confirm_permanent = false
+            } else if s.review_open {
+                s.review_open = false
+            } else if s.show_help {
+                s.show_help = false
+            } else {
+                let vr = view_root_of(s)
+                if vr != s.tree.root {
+                    if node_parent(s.tree, vr) is .Some(parent) {
+                        s.view_root = parent
+                        s.selected = .Some(parent)
+                        s.hover = .None
+                    }
+                }
+            }
+        }
+        .MarkSelected => {
+            if !s.review_open && !s.confirm_permanent {
+                if s.selected is .Some(node) { toggle_node_mark(mut s, node) }
+            }
+        }
+        .ToggleHelp => { s.show_help = !s.show_help }
+        .Quit => cmds.quit()
+        .Activate => {
+            if s.confirm_permanent {
+                s.confirm_permanent = false
+                perform_removal(mut s)
+            } else if s.review_open {
+                if s.removal_mode is .Permanent && !s.confirm_permanent {
+                    s.confirm_permanent = true
+                } else {
+                    perform_removal(mut s)
+                }
+            } else {
+                let vr = view_root_of(s)
+                if s.selected is .Some(node) && node < s.tree.nodes.len() {
+                    let n = s.tree.nodes[node]
+                    if n.kind == .Dir && !n.children.is_empty() && node != vr {
+                        s.view_root = node
+                        s.hover = .None
+                    }
+                }
+            }
+        }
+        .OpenReview => {
+            if !s.review_open {
+                if s.marks.is_empty() {
+                    s.notice = "nothing is marked"
+                } else {
+                    s.review_open = true
+                    s.confirm_permanent = false
+                    if s.free_bytes is .None { s.free_bytes = measure_free_space(s.path) }
+                }
+            }
+        }
+        .CloseReview => {
+            s.review_open = false
+            s.confirm_permanent = false
+        }
+        .ClearMarks => {
+            clear_marks(mut s.marks)
+            s.confirm_permanent = false
+            s.notice = "marks cleared"
+        }
+        .SetMode { mode } => {
+            s.removal_mode = mode
+            s.confirm_permanent = false
+        }
+        .CommitRemoval => {
+            if s.marks.is_empty() {
+                s.notice = "nothing is marked"
+            } else if s.removal_mode is .Permanent && !s.confirm_permanent {
+                s.confirm_permanent = true
+            } else {
+                perform_removal(mut s)
+            }
+        }
+        .ConfirmRemoval => {
+            s.confirm_permanent = false
+            perform_removal(mut s)
+        }
+        .CancelConfirm => { s.confirm_permanent = false }
+        .Rescan => {
+            if !s.review_open && !s.confirm_permanent { rescan_state(mut s) }
+        }
     }
 }
 
-pub fn run(move path: str, move tree: Tree) -> u8 needs { ui.WindowHost } {
-    ui.app.run("diskvein", 1180.0, 760.0, State { path, tree }, draw, on)
+pub fn run(move path: str, move tree: Tree) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks } {
+    let vr = tree.root
+    ui.app.run("diskvein", 1180.0, 760.0, State { path, tree, view_root: vr }, draw,
+        |mut st: State, move msg: Msg, mut cmds: ui.Cmds<Msg>| {
+            on(mut st, move msg, mut cmds)
+        })
 }
 
 priv fn category_hue(cat: Category) -> (f64, f64) {

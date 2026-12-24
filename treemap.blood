@@ -19,6 +19,10 @@ pub fn Rect.area(r: Rect) -> f32 {
     std.f32.max(r.w, 0.0) * std.f32.max(r.h, 0.0)
 }
 
+pub fn Rect.contains(r: Rect, x: f32, y: f32) -> bool {
+    x >= r.x && x < r.right() && y >= r.y && y < r.bottom()
+}
+
 pub fn Rect.inset(r: Rect, padding: f32) -> Rect {
     Rect {
         x: r.x + padding
@@ -50,9 +54,18 @@ pub struct Tile {
 }
 
 pub fn layout(tree: Tree, root: u64, area: Rect, options: LayoutOptions) -> Vec<Tile> {
-    let out: Vec<Tile> = []
+    let out: Vec<Tile> = Vec.with_capacity<Tile>(128u64)
     place_children(tree, root, area, options, 0, mut out)
     out
+}
+
+pub fn hit(tiles: [Tile], x: f32, y: f32) -> Option<Tile> {
+    for i in 0..tiles.len() {
+        let ix = tiles.len() - 1u64 - i
+        let tile = tiles[ix]
+        if tile.rect.contains(x, y) { return .Some(tile) }
+    }
+    .None
 }
 
 priv fn place_children(
@@ -65,8 +78,17 @@ priv fn place_children(
 ) {
     let node = tree.nodes[node_id]
     if node.children.is_empty() || area.area() <= 0.0 { return }
+    if node.children.len() == 1u64 {
+        let child = node.children[0]
+        if tree.nodes[child].bytes == 0u64 { return }
+        let pad = if depth == 0 { options.padding_outer } else { options.padding }
+        let rect = area.inset(pad)
+        if rect.w < options.min_tile || rect.h < options.min_tile { return }
+        emit_tile(tree, child, rect, options, depth, mut out)
+        return
+    }
 
-    let ranked: Vec<(u64, u64)> = []
+    let ranked: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(node.children.len())
     for child_id in node.children {
         let value = tree.nodes[child_id].bytes
         if value > 0 { ranked.push((value, child_id)) }
@@ -75,8 +97,8 @@ priv fn place_children(
     ranked.sort_by { a, b => b.0.cmp(a.0) }
 
     let kept = std.num.min<u64>(ranked.len(), options.max_children)
-    let values: Vec<f64> = []
-    let sources: Vec<u64> = []
+    let values: Vec<f64> = Vec.with_capacity<f64>(kept + 1u64)
+    let sources: Vec<u64> = Vec.with_capacity<u64>(kept + 1u64)
     let kept_sum: u64 = 0
     for i in 0..kept {
         let value = ranked[i].0
@@ -85,16 +107,18 @@ priv fn place_children(
         kept_sum += value
     }
     let tail_count = ranked.len() - kept
+    let sorted = true
     if tail_count > 0 {
         let tail = 0
         for i in kept..ranked.len() { tail += ranked[i].0 }
         if tail > 0 {
+            if values.len() > 0u64 && tail.to_f64() > values[values.len() - 1u64] { sorted = false }
             values.push(tail.to_f64())
             sources.push(NO_NODE)
         }
     }
 
-    let rects = squarify(values, area)
+    let rects = if sorted { squarify_sorted(values, area) } else { squarify(values, area) }
     for slot in 0..values.len() {
         let pad = if depth == 0 { options.padding_outer } else { options.padding }
         let rect = rects[slot].inset(pad)
@@ -111,26 +135,30 @@ priv fn place_children(
             })
             continue
         }
-        let subdividable = tree.nodes[source].kind == .Dir
-            && depth + 1 < options.max_depth
-        let header: Option<Rect> = if subdividable { header_band(rect, options, depth) } else { .None }
-        out.push(Tile {
-            node: source
-            others: false
-            others_count: 0
-            rect
-            depth
-            header
-        })
-        if header is .Some(h) {
-            let body = Rect {
-                x: rect.x
-                y: h.bottom()
-                w: rect.w
-                h: rect.bottom() - h.bottom()
-            }
-            place_children(tree, source, body, options, depth + 1, mut out)
+        emit_tile(tree, source, rect, options, depth, mut out)
+    }
+}
+
+priv fn emit_tile(tree: Tree, source: u64, rect: Rect, options: LayoutOptions, depth: u32, mut out: Vec<Tile>) {
+    let subdividable = tree.nodes[source].kind == .Dir
+        && depth + 1 < options.max_depth
+    let header: Option<Rect> = if subdividable { header_band(rect, options, depth) } else { .None }
+    out.push(Tile {
+        node: source
+        others: false
+        others_count: 0
+        rect
+        depth
+        header
+    })
+    if header is .Some(h) {
+        let body = Rect {
+            x: rect.x
+            y: h.bottom()
+            w: rect.w
+            h: rect.bottom() - h.bottom()
         }
+        place_children(tree, source, body, options, depth + 1, mut out)
     }
 }
 
@@ -203,6 +231,70 @@ pub fn squarify(values: [f64], area: Rect) -> Vec<Rect> {
                 } else { 0.0 }
                 let width = std.f32.max(std.f32.min(raw, free.right() - x), 0.0)
                 rects[order[index]] = Rect { x, y: free.y, w: width, h: strip_h }
+                x += width
+            }
+            free.y += strip_h
+            free.h -= strip_h
+        }
+        start = end
+    }
+    rects
+}
+
+
+priv fn squarify_sorted(values: [f64], area: Rect) -> Vec<Rect> {
+    let n = values.len()
+    let rects = Vec.filled<Rect>(n, Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+    if n == 0u64 || area.w <= 0.0 || area.h <= 0.0 { return rects }
+    let total: f64 = 0.0
+    for i in 0..n {
+        let value = values[i]
+        if value <= 0.0 { return squarify(values, area) }
+        total += value
+    }
+    let scale = area.w.to_f64() * area.h.to_f64() / total
+    let areas: Vec<f64> = Vec.with_capacity<f64>(n)
+    for i in 0..n { areas.push(values[i] * scale) }
+
+    let free = area
+    let start: u64 = 0
+    while start < n {
+        let side = std.f64.min(free.w.to_f64(), free.h.to_f64())
+        let end = start + 1
+        let row_sum = areas[start]
+        let row_worst = worst_ratio(areas[start..end], row_sum, side)
+        while end < n {
+            let candidate_sum = row_sum + areas[end]
+            let candidate_worst = worst_ratio(areas[start..=end], candidate_sum, side)
+            if candidate_worst > row_worst { break }
+            row_sum = candidate_sum
+            row_worst = candidate_worst
+            end += 1
+        }
+        if free.w >= free.h {
+            let strip_w = (row_sum / free.h.to_f64()).to_f32()
+            strip_w = std.f32.min(strip_w, free.w)
+            let y = free.y
+            for index in start..end {
+                let raw = if strip_w > 0.0 {
+                    (areas[index] / strip_w.to_f64()).to_f32()
+                } else { 0.0 }
+                let height = std.f32.max(std.f32.min(raw, free.bottom() - y), 0.0)
+                rects[index] = Rect { x: free.x, y, w: strip_w, h: height }
+                y += height
+            }
+            free.x += strip_w
+            free.w -= strip_w
+        } else {
+            let strip_h = (row_sum / free.w.to_f64()).to_f32()
+            strip_h = std.f32.min(strip_h, free.h)
+            let x = free.x
+            for index in start..end {
+                let raw = if strip_h > 0.0 {
+                    (areas[index] / strip_h.to_f64()).to_f32()
+                } else { 0.0 }
+                let width = std.f32.max(std.f32.min(raw, free.right() - x), 0.0)
+                rects[index] = Rect { x, y: free.y, w: width, h: strip_h }
                 x += width
             }
             free.y += strip_h

@@ -1,0 +1,120 @@
+namespace diskvein
+
+priv fn guard_marks() -> Vec<Mark> {
+    let marks: Vec<Mark> = []
+    marks.push(Mark { path: "/scan/ok.bin", bytes: 10, files: 1, is_dir: false, on_volume: true })
+    marks.push(Mark { path: "/scan/dir", bytes: 20, files: 1, is_dir: true, on_volume: true })
+    marks
+}
+
+test "guard refuses root, home, home ancestors, mounts, symlinks, outside root" {
+    let home: Option<str> = .Some("/home/user")
+    let mounts: [str; 2] = ["/", "/mnt/data"]
+    assert refusal("/", "/", home, mounts) is .Some(.FilesystemRoot)
+    assert refusal("/scan", "/scan", home, mounts) is .Some(.ScannedRoot)
+    assert refusal("/home/user", "/", home, mounts) is .Some(.Home)
+    assert refusal("/home", "/", home, mounts) is .Some(.HomeAncestor)
+    assert refusal("/mnt/data", "/", home, mounts) is .Some(.MountPoint)
+    assert refusal("/mnt", "/", home, mounts) is .Some(.MountBelow)
+    assert refusal("/elsewhere/file", "/scan", home, mounts) is .Some(.OutsideRoot)
+    assert refusal("/scan/file", "/scan", home, mounts) is .None
+    assert refusal_resolved("/scan/link", "/etc/passwd", "/scan", home, []) is .Some(.SymlinkTarget)
+    assert refusal_resolved("/scan/good", "/scan/good", "/scan", home, []) is .None
+}
+
+test "plan blocks refused paths and drops nested covered marks" {
+    let marks: Vec<Mark> = []
+    marks.push(Mark { path: "/scan/a", bytes: 10, files: 1, is_dir: true, on_volume: true })
+    marks.push(Mark { path: "/scan/a/child", bytes: 5, files: 1, is_dir: false, on_volume: true })
+    marks.push(Mark { path: "/scan", bytes: 100, files: 2, is_dir: true, on_volume: true })
+    marks.push(Mark { path: "/other/x", bytes: 7, files: 1, is_dir: false, on_volume: true })
+    let home: Option<str> = .Some("/home/user")
+    let plan = plan_removal(marks, "/scan", home, [])
+    assert plan.targets.len() == 1u64 && plan.targets[0u64].path == "/scan/a"
+    assert plan.covered.len() == 1u64 && plan.covered[0u64].path == "/scan/a/child"
+    assert plan.blocked.len() == 2u64
+    let has_root = false
+    let has_out = false
+    for b in plan.blocked {
+        if b.reason is .ScannedRoot { has_root = true }
+        if b.reason is .OutsideRoot { has_out = true }
+    }
+    assert has_root && has_out
+}
+
+test "permanent removal deletes marked paths and leaves neighbours intact" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("dv-remove")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let doomed = t.join("doomed.bin")?
+        let keep = t.join("keep.bin")?
+        let gone_dir = t.join("nested")?
+        std.sys.write_text(doomed, "delete me")?
+        std.sys.write_text(keep, "keep me")?
+        std.sys.Fs.create_dir(gone_dir)?
+        std.sys.write_text(t.join("nested/inner.bin")?, "inner")?
+        let tree = scan(root, ScanOptions { apparent: true, one_filesystem: true, dedup_hardlinks: true })
+        assert tree.root_ok
+        let marks: Vec<Mark> = []
+        let doomed_mark = mark_node(tree, resolve_path(tree, doomed) ?? 0u64, true) ?? Mark { path: "", bytes: 0, files: 0, is_dir: false }
+        let dir_mark = mark_node(tree, resolve_path(tree, gone_dir) ?? 0u64, true) ?? doomed_mark
+        marks.push(Mark { path: doomed.clone(), bytes: 10, files: 1, is_dir: false, on_volume: true })
+        marks.push(Mark { path: gone_dir.clone(), bytes: 10, files: 1, is_dir: true, on_volume: true })
+        let home = current_home()
+        let mounts = current_mounts()
+        let plan = plan_removal_checked(marks, root, home, mounts)
+        assert plan.targets.len() == 2u64 && plan.blocked.is_empty()
+        let before = measure_free_space(root)
+        assert before is .Some(_)
+        let out = remove_targets(plan, .Permanent, "")
+        assert out.removed == 2u64 && out.failed == 0u64
+        assert !(std.sys.Fs.exists(doomed) ?? true)
+        assert !(std.sys.Fs.exists(gone_dir) ?? true)
+        assert (std.sys.Fs.exists(keep) ?? false)
+        let after = measure_free_space(root)
+        assert after is .Some(_)
+        let _ = doomed_mark
+        let _ = dir_mark
+    }
+}
+
+test "trash mode moves a marked file into the trash directory" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("dv-trash")?
+        defer std.test.TempDir.close_quiet(move t)
+        let file = t.join("old.bin")?
+        std.sys.write_text(file, "old")?
+        let trash = t.join("trash")?
+        assert trash_into(file, trash)
+        assert !(std.sys.Fs.exists(file) ?? true)
+        assert (std.sys.Fs.exists(t.join("trash/files/old.bin")?) ?? false)
+        assert (std.sys.Fs.exists(t.join("trash/info/old.bin.trashinfo")?) ?? false)
+    }
+}
+
+test "guard_target refuses a symlink resolving outside the scanned root" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("dv-link")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.join("root")?
+        std.sys.Fs.create_dir(root)?
+        let outside = t.join("outside.bin")?
+        std.sys.write_text(outside, "outside")?
+        let link = t.join("root/link.bin")?
+        std.sys.Fs.symlink(outside, link)?
+        assert guard_target(link, root, .None, []) is .Some(.SymlinkTarget)
+        assert guard_target(t.join("root/missing.bin")?, root, .None, []) is .None
+        assert same_volume(root, root)
+        let inside = t.join("root/inside.bin")?
+        std.sys.write_text(inside, "inside")?
+        assert guard_target(inside, root, .None, []) is .None
+    }
+}
+
+test "df output parsing yields free bytes" {
+    let text = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 100000 40000 60000 40% /\n"
+    assert parse_df_free(text) is .Some(61440000u64)
+    assert parse_df_free("bad") is .None
+    assert parse_df_free("Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 1 1 x 1% /\n") is .None
+}
