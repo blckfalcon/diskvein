@@ -1,0 +1,232 @@
+namespace diskvein
+
+
+pub const NO_NODE: u64 = 18446744073709551615
+
+@derive(Copy, Eq, Show, Default)
+pub struct Rect {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+pub fn Rect.right(r: Rect) -> f32 { r.x + r.w }
+
+pub fn Rect.bottom(r: Rect) -> f32 { r.y + r.h }
+
+pub fn Rect.area(r: Rect) -> f32 {
+    std.f32.max(r.w, 0.0) * std.f32.max(r.h, 0.0)
+}
+
+pub fn Rect.inset(r: Rect, padding: f32) -> Rect {
+    Rect {
+        x: r.x + padding
+        y: r.y + padding
+        w: std.f32.max(r.w - padding * 2.0, 0.0)
+        h: std.f32.max(r.h - padding * 2.0, 0.0)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct LayoutOptions {
+    pub max_depth: u32 = 4
+    pub padding: f32 = 1.0
+    pub padding_outer: f32 = 3.0
+    pub min_tile: f32 = 5.0
+    pub max_children: u64 = 96
+    pub header: f32 = 20.0
+    pub header_inner: f32 = 15.0
+}
+
+@derive(Copy, Show)
+pub struct Tile {
+    pub node: u64
+    pub others: bool
+    pub others_count: u64
+    pub rect: Rect
+    pub depth: u32
+    pub header: Option<Rect>
+}
+
+pub fn layout(tree: Tree, root: u64, area: Rect, options: LayoutOptions) -> Vec<Tile> {
+    let out: Vec<Tile> = []
+    place_children(tree, root, area, options, 0, mut out)
+    out
+}
+
+priv fn place_children(
+    tree: Tree,
+    node_id: u64,
+    area: Rect,
+    options: LayoutOptions,
+    depth: u32,
+    mut out: Vec<Tile>,
+) {
+    let node = tree.nodes[node_id]
+    if node.children.is_empty() || area.area() <= 0.0 { return }
+
+    let ranked: Vec<(u64, u64)> = []
+    for child_id in node.children {
+        let value = tree.nodes[child_id].bytes
+        if value > 0 { ranked.push((value, child_id)) }
+    }
+    if ranked.is_empty() { return }
+    ranked.sort_by { a, b => b.0.cmp(a.0) }
+
+    let kept = std.num.min<u64>(ranked.len(), options.max_children)
+    let values: Vec<f64> = []
+    let sources: Vec<u64> = []
+    let kept_sum: u64 = 0
+    for i in 0..kept {
+        let value = ranked[i].0
+        values.push(value.to_f64())
+        sources.push(ranked[i].1)
+        kept_sum += value
+    }
+    let tail_count = ranked.len() - kept
+    if tail_count > 0 {
+        let tail = 0
+        for i in kept..ranked.len() { tail += ranked[i].0 }
+        if tail > 0 {
+            values.push(tail.to_f64())
+            sources.push(NO_NODE)
+        }
+    }
+
+    let rects = squarify(values, area)
+    for slot in 0..values.len() {
+        let pad = if depth == 0 { options.padding_outer } else { options.padding }
+        let rect = rects[slot].inset(pad)
+        if rect.w < options.min_tile || rect.h < options.min_tile { continue }
+        let source = sources[slot]
+        if source == NO_NODE {
+            out.push(Tile {
+                node: NO_NODE
+                others: true
+                others_count: tail_count
+                rect
+                depth
+                header: .None
+            })
+            continue
+        }
+        let subdividable = tree.nodes[source].kind == .Dir
+            && depth + 1 < options.max_depth
+        let header: Option<Rect> = if subdividable { header_band(rect, options, depth) } else { .None }
+        out.push(Tile {
+            node: source
+            others: false
+            others_count: 0
+            rect
+            depth
+            header
+        })
+        if header is .Some(h) {
+            let body = Rect {
+                x: rect.x
+                y: h.bottom()
+                w: rect.w
+                h: rect.bottom() - h.bottom()
+            }
+            place_children(tree, source, body, options, depth + 1, mut out)
+        }
+    }
+}
+
+priv fn header_band(rect: Rect, options: LayoutOptions, depth: u32) -> Option<Rect> {
+    let height = if depth == 0 { options.header } else { options.header_inner }
+    let body = rect.h - height
+    if rect.w < 44.0 || body < options.min_tile * 3.0 {
+        .None
+    } else {
+        .Some(Rect { x: rect.x, y: rect.y, w: rect.w, h: height })
+    }
+}
+
+pub fn squarify(values: [f64], area: Rect) -> Vec<Rect> {
+    let n = values.len()
+    let rects = Vec.filled<Rect>(n, Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+    let total: f64 = 0.0
+    for i in 0..n {
+        let value = values[i]
+        if value > 0.0 { total += value }
+    }
+    if total <= 0.0 || area.w <= 0.0 || area.h <= 0.0 { return rects }
+
+    let order: Vec<u64> = []
+    for i in 0..n {
+        if values[i] > 0.0 { order.push(i) }
+    }
+    order.sort_by { a, b => cmp_f64_desc(values[a], values[b]) }
+
+    let scale = area.w.to_f64() * area.h.to_f64() / total
+    let areas: Vec<f64> = []
+    for i in 0..order.len() { areas.push(values[order[i]] * scale) }
+
+    let free = area
+    let start: u64 = 0
+    while start < areas.len() {
+        let side = std.f64.min(free.w.to_f64(), free.h.to_f64())
+        let end = start + 1
+        let row_sum = areas[start]
+        let row_worst = worst_ratio(areas[start..end], row_sum, side)
+        while end < areas.len() {
+            let candidate_sum = row_sum + areas[end]
+            let candidate_worst = worst_ratio(areas[start..=end], candidate_sum, side)
+            if candidate_worst > row_worst { break }
+            row_sum = candidate_sum
+            row_worst = candidate_worst
+            end += 1
+        }
+        if free.w >= free.h {
+            let strip_w = (row_sum / free.h.to_f64()).to_f32()
+            strip_w = std.f32.min(strip_w, free.w)
+            let y = free.y
+            for index in start..end {
+                let raw = if strip_w > 0.0 {
+                    (areas[index] / strip_w.to_f64()).to_f32()
+                } else { 0.0 }
+                let height = std.f32.max(std.f32.min(raw, free.bottom() - y), 0.0)
+                rects[order[index]] = Rect { x: free.x, y, w: strip_w, h: height }
+                y += height
+            }
+            free.x += strip_w
+            free.w -= strip_w
+        } else {
+            let strip_h = (row_sum / free.w.to_f64()).to_f32()
+            strip_h = std.f32.min(strip_h, free.h)
+            let x = free.x
+            for index in start..end {
+                let raw = if strip_h > 0.0 {
+                    (areas[index] / strip_h.to_f64()).to_f32()
+                } else { 0.0 }
+                let width = std.f32.max(std.f32.min(raw, free.right() - x), 0.0)
+                rects[order[index]] = Rect { x, y: free.y, w: width, h: strip_h }
+                x += width
+            }
+            free.y += strip_h
+            free.h -= strip_h
+        }
+        start = end
+    }
+    rects
+}
+
+priv fn cmp_f64_desc(a: f64, b: f64) -> Ordering {
+    if a > b { .Less } else if a < b { .Greater } else { .Equal }
+}
+
+priv fn worst_ratio(areas: [f64], row_sum: f64, side: f64) -> f64 {
+    if row_sum <= 0.0 || side <= 0.0 { return std.f64.INFINITY }
+    let thickness = row_sum / side
+    let worst: f64 = 0.0
+    for i in 0..areas.len() {
+        let area = areas[i]
+        if area <= 0.0 || thickness <= 0.0 { continue }
+        let other = area / thickness
+        let ratio = std.f64.max(thickness / other, other / thickness)
+        worst = std.f64.max(worst, ratio)
+    }
+    worst
+}

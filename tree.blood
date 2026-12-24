@@ -1,0 +1,171 @@
+namespace diskvein
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Dir, File, Link, Other }
+
+@derive(Show)
+pub struct Node {
+    pub name: str
+    pub kind: Kind
+    pub bytes: u64
+    pub files: u64
+    pub children: Vec<u64>
+    pub category: Category
+}
+
+pub struct Tree {
+    pub nodes: Vec<Node>
+    pub root: u64
+    pub path: str
+    pub total_bytes: u64
+    pub total_files: u64
+    pub unreadable: u64
+    pub root_ok: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScanOptions {
+    pub apparent: bool
+    pub one_filesystem: bool
+    pub dedup_hardlinks: bool
+}
+
+pub fn ScanOptions.defaults() -> ScanOptions {
+    ScanOptions { apparent: false, one_filesystem: true, dedup_hardlinks: true }
+}
+
+priv struct ScanCtx {
+    nodes: Vec<Node>
+    seen_inodes: Set<u64>
+    unreadable: u64
+}
+
+pub fn scan(path: str, options: ScanOptions) -> Tree
+    needs { std.sys.Fs, std.os.Libc } {
+    let root_st = std.os.lstat(path) ?? std.sys.zero_stat()
+    let root_ok = std.sys.stat_mode(root_st) != 0
+    let root_dev = std.sys.stat_dev(root_st)
+    let ctx = ScanCtx {
+        nodes: []
+        seen_inodes: Set.new()
+        unreadable: 0
+    }
+    ctx.nodes.push(Node {
+        name: path.clone()
+        kind: .Dir
+        bytes: 0
+        files: 0
+        children: []
+        category: .Other
+    })
+    let total_bytes: u64 = 0
+    let total_files: u64 = 0
+    if root_ok {
+        let totals = scan_dir(mut ctx, 0, path, root_dev, options)
+        total_bytes = totals.0
+        total_files = totals.1
+    } else {
+        ctx.unreadable += 1
+    }
+    let nodes = ctx.nodes
+    let unreadable = ctx.unreadable
+    Tree {
+        nodes
+        root: 0
+        path: path.clone()
+        total_bytes
+        total_files
+        unreadable
+        root_ok
+    }
+}
+
+priv fn scan_dir(
+    mut ctx: ScanCtx,
+    dir_id: u64,
+    dir_path: str,
+    root_dev: u64,
+    options: ScanOptions,
+) -> (u64, u64) needs { std.sys.Fs, std.os.Libc } {
+    let entries = try { std.sys.Fs.list(dir_path)? } catch {
+        std.sys.IoError { .. } => {
+            ctx.unreadable += 1
+            []
+        }
+    }
+    let parent_category = ctx.nodes[dir_id].category
+    let total_bytes: u64 = 0
+    let total_files: u64 = 0
+
+    for entry in entries {
+        let child_path = std.path.join(dir_path, entry.name)
+        let st = std.os.lstat(child_path) ?? std.sys.zero_stat()
+        if std.sys.stat_mode(st) == 0 {
+            ctx.unreadable += 1
+            continue
+        }
+        let meta = std.sys.stat_meta(st)
+        let kind = meta.kind
+        if kind == .Dir {
+            if options.one_filesystem && meta.dev != root_dev { continue }
+            let category = category_of_name(entry.name) ?? parent_category
+            let child_id = ctx.nodes.len()
+            ctx.nodes.push(Node {
+                name: entry.name.clone()
+                kind: .Dir
+                bytes: 0
+                files: 0
+                children: []
+                category
+            })
+            ctx.nodes[dir_id].children.push(child_id)
+            let sub = scan_dir(mut ctx, child_id, child_path, root_dev, options)
+            ctx.nodes[child_id].bytes = sub.0
+            ctx.nodes[child_id].files = sub.1
+            total_bytes += sub.0
+            total_files += sub.1
+            continue
+        }
+
+        let bytes: u64 = 0
+        let files: u64 = 0
+        let node_kind = Kind.Other
+        if kind == .File {
+            node_kind = .File
+            files = 1
+            bytes = measure_bytes(st, meta.len, options)
+            if options.dedup_hardlinks && meta.nlink > 1 {
+                let fresh = ctx.seen_inodes.insert(meta.inode)
+                if !fresh { bytes = 0 }
+            }
+        } else if kind == .Symlink {
+            node_kind = .Link
+            bytes = measure_bytes(st, meta.len, options)
+        }
+        let child_id = ctx.nodes.len()
+        ctx.nodes.push(Node {
+            name: entry.name.clone()
+            kind: node_kind
+            bytes
+            files
+            children: []
+            category: parent_category
+        })
+        ctx.nodes[dir_id].children.push(child_id)
+        total_bytes += bytes
+        total_files += files
+    }
+
+    ctx.nodes[dir_id].bytes = total_bytes
+    ctx.nodes[dir_id].files = total_files
+    (total_bytes, total_files)
+}
+
+priv fn measure_bytes(st: std.sys.CStat, len: u64, options: ScanOptions) -> u64 {
+    if options.apparent {
+        len
+    } else {
+        let blocks = std.sys.stat_blocks(st)
+        if blocks > 0 { blocks.to_u64() * 512 } else { 0 }
+    }
+}

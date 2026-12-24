@@ -1,0 +1,52 @@
+namespace diskvein
+
+const BYTE_UNITS: [str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"]
+
+pub fn human_bytes(bytes: u64) -> str {
+    human_bytes_fmt(bytes, true)
+}
+
+pub fn human_bytes_short(bytes: u64) -> str {
+    human_bytes_fmt(bytes, false)
+}
+
+priv fn human_bytes_fmt(bytes: u64, gap: bool) -> str {
+    let value = bytes.to_f64()
+    let unit: u64 = 0
+    while value >= 1023.5 && unit + 1 < 6 {
+        value /= 1024.0
+        unit += 1
+    }
+    let out = ""
+    if unit == 0 {
+        out.push_u64(bytes)
+    } else if value < 9.95 {
+        out.push(std.text.fmt_f64_fixed(value, 1))
+    } else {
+        out.push(std.text.fmt_f64_fixed(value, 0))
+    }
+    if gap {
+        out.push(" ")
+    }
+    out.push(BYTE_UNITS[unit])
+    out
+}
+
+pub fn human_count(count: u64) -> str {
+    if count < 10_000 {
+        return "${count}"
+    }
+    let value = count.to_f64()
+    let out = ""
+    if value < 999_950.0 {
+        out.push(std.text.fmt_f64_fixed(value / 1_000.0, 1))
+        out.push("k")
+    } else if value < 999_950_000.0 {
+        out.push(std.text.fmt_f64_fixed(value / 1_000_000.0, 1))
+        out.push("M")
+    } else {
+        out.push(std.text.fmt_f64_fixed(value / 1_000_000_000.0, 1))
+        out.push("G")
+    }
+    out
+}

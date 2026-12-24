@@ -1,0 +1,111 @@
+namespace diskvein
+
+priv fn file_node(name: str, bytes: u64) -> Node {
+    Node { name: name.clone(), kind: .File, bytes, files: 1, children: [], category: .Other }
+}
+
+priv fn dir_node(name: str, bytes: u64, files: u64, children: Vec<u64>) -> Node {
+    Node { name: name.clone(), kind: .Dir, bytes, files, children: children.clone(), category: .Other }
+}
+
+priv fn sample_tree() -> Tree {
+    let nodes: Vec<Node> = [
+        dir_node("root", 160, 3, [1, 3]),
+        dir_node("big", 150, 2, [2, 4]),
+        file_node("inside", 100),
+        file_node("small", 10),
+        file_node("also", 50),
+    ]
+    Tree {
+        nodes
+        root: 0
+        path: "/sample"
+        total_bytes: 160
+        total_files: 3
+        unreadable: 0
+        root_ok: true
+    }
+}
+
+test "squarify fills the area" {
+    let values: [f64; 6] = [40.0, 30.0, 20.0, 5.0, 3.0, 2.0]
+    let area = Rect { x: 0.0, y: 0.0, w: 800.0, h: 500.0 }
+    let rects = squarify(values, area)
+    let covered: f32 = 0.0
+    for r in rects { covered += r.area() }
+    assert std.f32.abs(covered - area.area()) < 1.0
+    for r in rects {
+        assert r.x >= -0.01 && r.y >= -0.01
+        assert r.right() <= area.right() + 0.01
+        assert r.bottom() <= area.bottom() + 0.01
+    }
+}
+
+test "squarify keeps aspect ratios reasonable" {
+    let values: [f64; 7] = [6.0, 6.0, 4.0, 3.0, 2.0, 2.0, 1.0]
+    let area = Rect { x: 0.0, y: 0.0, w: 600.0, h: 400.0 }
+    for r in squarify(values, area) {
+        let ratio = std.f32.max(r.w / r.h, r.h / r.w)
+        assert ratio <= 4.0
+    }
+}
+
+test "squarify survives degenerate input" {
+    let empty: [f64; 0] = []
+    assert squarify(empty, Rect { x: 0.0, y: 0.0, w: 800.0, h: 500.0 }).len() == 0
+    let zeros: [f64; 2] = [0.0, 0.0]
+    let rects = squarify(zeros, Rect { x: 0.0, y: 0.0, w: 800.0, h: 500.0 })
+    assert rects.len() == 2
+    for r in rects { assert r.area() < 0.01 }
+}
+
+test "layout nests children inside their parent and keeps headers" {
+    let t = sample_tree()
+    let area = Rect { x: 0.0, y: 0.0, w: 800.0, h: 500.0 }
+    let tiles = layout(t, 0, area, LayoutOptions {})
+    assert tiles.len() == 4
+    assert tiles[0].node == 1 && tiles[0].depth == 0
+    assert tiles[1].node == 2 && tiles[1].depth == 1
+    assert tiles[2].node == 4 && tiles[2].depth == 1
+    assert tiles[3].node == 3 && tiles[3].depth == 0
+    let parent = tiles[0].rect
+    let header = tiles[0].header ?? Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert header.w > 0.0 && header.h > 0.0
+    assert std.f32.abs(header.y - parent.y) < 0.01
+    for i in 1..3 {
+        let child = tiles[i].rect
+        assert child.x >= parent.x - 0.01 && child.y >= header.bottom() - 0.01
+        assert child.right() <= parent.right() + 0.01
+        assert child.bottom() <= parent.bottom() + 0.01
+    }
+}
+
+test "layout depth one stops at direct children" {
+    let t = sample_tree()
+    let area = Rect { x: 0.0, y: 0.0, w: 800.0, h: 500.0 }
+    let tiles = layout(t, 0, area, LayoutOptions { max_depth: 1 })
+    assert tiles.len() == 2
+    assert tiles[0].header is .None
+}
+
+test "layout merges the tail into Others" {
+    let nodes: Vec<Node> = [
+        Node { name: "root", kind: .Dir, bytes: 0, files: 0, children: [], category: .Other }
+    ]
+    let total: u64 = 0
+    for i in 0..5 {
+        let bytes = (5 - i) * 10
+        total += bytes
+        nodes.push(file_node("f", bytes))
+        nodes[0].children.push(i + 1)
+    }
+    nodes[0].bytes = total
+    let t = Tree { nodes, root: 0, path: "/sample", total_bytes: total, total_files: 5, unreadable: 0, root_ok: true }
+    let area = Rect { x: 0.0, y: 0.0, w: 400.0, h: 300.0 }
+    let tiles = layout(t, 0, area, LayoutOptions { max_children: 2 })
+    assert tiles.len() == 3
+    let others = tiles[tiles.len() - 1]
+    assert others.others
+    assert others.others_count == 3
+    assert others.node == NO_NODE
+}

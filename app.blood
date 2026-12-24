@@ -1,0 +1,128 @@
+namespace diskvein
+
+@derive(Copy, Eq)
+pub enum Msg { Noop }
+
+pub struct State {
+    pub path: str
+    pub tree: Tree
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let bar_h: f32 = 40.0
+    let vp = v.vp()
+    let mosaic_h = if vp.h > bar_h { vp.h - bar_h } else { 0.0 }
+    let area = Rect { x: 0.0, y: 0.0, w: vp.w, h: mosaic_h }
+    let tiles = layout(s.tree, s.tree.root, area, LayoutOptions {})
+
+    let root_style = v.style(ui.Style { bg: .Some(t.bg) })
+    let bar_style = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(14.0, 10.0) })
+    let title_style = v.style(ui.Style {
+        color: .Some(t.text)
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+    })
+    let mosaic_style = v.style(ui.Style { bg: .Some(t.bg) })
+    let label_font = ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    let label_color = ui.Color.srgb(232, 232, 236, 1.0)
+
+    let title = "${s.path}    ${human_bytes(s.tree.total_bytes)}    ${human_count(s.tree.total_files)} files"
+    v.col("root", ui.Box { h: .Fill, style: root_style }) { mut v =>
+        v.row("bar", ui.Box { h: .Fixed(bar_h), style: bar_style, align: .Center }) { mut v =>
+            v.text("title", title, title_style)
+        }
+        v.stack("mosaic", ui.Box { h: .Fill, style: mosaic_style }) { mut v =>
+            for tile in tiles {
+                if tile.others {
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect.new(tile.rect.x, tile.rect.y, tile.rect.w, tile.rect.h)
+                        fill: ui.Color.srgb(46, 49, 56, 1.0)
+                    })
+                } else {
+                    let cat = s.tree.nodes[tile.node].category
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect.new(tile.rect.x, tile.rect.y, tile.rect.w, tile.rect.h)
+                        fill: tile_fill(cat, tile.depth, t.bg)
+                    })
+                }
+            }
+            for tile in tiles {
+                if tile.others || tile.rect.w < 18.0 || tile.rect.h < 12.0 { continue }
+                let node = s.tree.nodes[tile.node]
+                let label = node.name.clone()
+                if tile.rect.w >= 130.0 {
+                    label.push("  ")
+                    label.push(human_bytes_short(node.bytes))
+                }
+                let lx = tile.rect.x + 4.0
+                let ly = tile.rect.y + 2.0
+                let lw = tile.rect.w - 8.0
+                let lh: f32 = 16.0
+                if tile.header is .Some(h) {
+                    lx = h.x + 4.0
+                    ly = h.y + 2.0
+                    lw = h.w - 8.0
+                    lh = h.h - 4.0
+                }
+                let tw = v.measure_text(label, label_font)
+                if tw <= lw && lh >= 10.0 {
+                    let _ = v.paint_text(label, ui.PaintText {
+                        at: ui.Rect.new(lx, ly, lw, lh)
+                        color: label_color
+                        font: label_font
+                    })
+                }
+            }
+        }
+    }
+}
+
+pub fn on(mut _s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Noop => {}
+    }
+}
+
+pub fn run(move path: str, move tree: Tree) -> u8 needs { ui.WindowHost } {
+    ui.app.run("diskvein", 1180.0, 760.0, State { path, tree }, draw, on)
+}
+
+priv fn category_hue(cat: Category) -> (f64, f64) {
+    match cat {
+        .Code => (0.605, 1.0)
+        .AgentScratch => (0.065, 1.0)
+        .Toolchain => (0.415, 1.0)
+        .Synced => (0.535, 1.0)
+        .Git => (0.955, 1.0)
+        .Media => (0.745, 1.0)
+        .Cache => (0.125, 0.95)
+        .Documents => (0.6, 0.18)
+        .Other => (0.6, 0.08)
+    }
+}
+
+priv fn tile_fill(cat: Category, depth: u32, bg: ui.Color) -> ui.Color {
+    let (h, chroma) = category_hue(cat)
+    let step: f64 = if depth > 4 { 4.0 } else { depth.to_f64() }
+    let sat = 0.26 * chroma
+    let light = 0.215 + step * 0.028
+    let (r, g, b) = hsl_rgb(h, sat, light)
+    ui.Color.mix_srgb(ui.Color.srgb(r, g, b, 1.0), bg, 0.12)
+}
+
+priv fn hsl_rgb(h: f64, s: f64, l: f64) -> (u8, u8, u8) {
+    let c = (1.0 - std.f64.abs(2.0 * l - 1.0)) * s
+    let hp = h * 6.0
+    let x = c * (1.0 - std.f64.abs(hp - 2.0 * std.f64.floor(hp / 2.0) - 1.0))
+    let m = l - c / 2.0
+    let (r1, g1, b1): (f64, f64, f64) = if hp < 1.0 { (c, x, 0.0) }
+        else if hp < 2.0 { (x, c, 0.0) }
+        else if hp < 3.0 { (0.0, c, x) }
+        else if hp < 4.0 { (0.0, x, c) }
+        else if hp < 5.0 { (x, 0.0, c) }
+        else { (c, 0.0, x) }
+    let r = std.f64.round((r1 + m) * 255.0).to_u8()
+    let g = std.f64.round((g1 + m) * 255.0).to_u8()
+    let b = std.f64.round((b1 + m) * 255.0).to_u8()
+    (r, g, b)
+}

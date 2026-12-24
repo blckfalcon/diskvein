@@ -1,0 +1,86 @@
+namespace diskvein
+
+@derive(Copy, Eq, Show)
+pub enum Category {
+    Code
+    AgentScratch
+    Toolchain
+    Synced
+    Git
+    Media
+    Documents
+    Cache
+    Other
+}
+
+pub fn category_of_name(name: str) -> Option<Category> {
+    let lower = std.text.lower(name)
+    if lower.starts_with("onedrive - ") || lower.starts_with("dropbox (") {
+        return .Some(.Synced)
+    }
+    if lower == "src" || lower == "code" || lower == "projects"
+        || lower == "repos" || lower == "dev" || lower == "work"
+        || lower == "workspace" || lower == "workspaces"
+        || lower == "github.com" || lower == "gitlab.com"
+        || lower == "sites" || lower == "development" {
+        return .Some(.Code)
+    }
+    if lower == ".codex" || lower == ".claude" || lower == ".herdr"
+        || lower == ".pi" || lower == ".cursor" || lower == ".aider"
+        || lower == ".gemini" || lower == ".continue" || lower == ".windsurf"
+        || lower == ".microsandbox" || lower == ".omp" || lower == ".agents"
+        || lower == ".openai" || lower == "tries" || lower == "worktrees"
+        || lower == "experiments" || lower == "scratch" || lower == "playground" {
+        return .Some(.AgentScratch)
+    }
+    if lower == ".cargo" || lower == ".rustup" || lower == ".local"
+        || lower == ".npm" || lower == ".pnpm-store" || lower == "pnpm"
+        || lower == ".bun" || lower == ".deno" || lower == "go"
+        || lower == ".gradle" || lower == ".m2" || lower == ".platformio"
+        || lower == "mise" || lower == ".mise" || lower == ".pyenv"
+        || lower == ".nvm" || lower == ".gem" || lower == "gem"
+        || lower == ".rbenv" || lower == ".espressif" || lower == ".arduino15"
+        || lower == ".config" || lower == ".vscode" || lower == ".zig"
+        || lower == ".rye" || lower == ".conda" || lower == "anaconda3"
+        || lower == "miniconda3" || lower == ".opam" || lower == ".ghcup"
+        || lower == ".stack" || lower == ".julia" || lower == ".dotnet"
+        || lower == ".android" || lower == ".sdkman" || lower == ".volta"
+        || lower == ".yarn" || lower == ".java" || lower == ".nuget"
+        || lower == "xcode" || lower == "coresimulator" {
+        return .Some(.Toolchain)
+    }
+    if lower == "sync" || lower == "dropbox" || lower == "nextcloud"
+        || lower == "google drive" || lower == "onedrive"
+        || lower == "pclouddrive" || lower == "mega" || lower == ".stversions"
+        || lower == "mobile documents" || lower == "cloudstorage"
+        || lower == "iclouddrive" {
+        return .Some(.Synced)
+    }
+    if lower == ".git" {
+        return .Some(.Git)
+    }
+    if lower == "pictures" || lower == "photos" || lower == "music"
+        || lower == "videos" || lower == "movies" || lower == "steam"
+        || lower == "steamlibrary" || lower == "steamapps"
+        || lower == "emulation" || lower == "models" || lower == ".ollama"
+        || lower == ".lmstudio" || lower == "games" || lower == "wineprefix" {
+        return .Some(.Media)
+    }
+    if lower == "documents" || lower == "desktop" || lower == "downloads"
+        || lower == "books" || lower == "notes" || lower == "obsidian"
+        || lower == "public" || lower == "templates" {
+        return .Some(.Documents)
+    }
+    if lower == ".cache" || lower == "cache" || lower == "caches"
+        || lower == ".ccache" || lower == ".sccache" || lower == "_cacache"
+        || lower == "__pycache__" || lower == "node_modules"
+        || lower == "trash" || lower == ".trash" || lower == "tmp"
+        || lower == ".tmp" || lower == "deriveddata"
+        || lower == "ios devicesupport" || lower == "watchos devicesupport"
+        || lower == "temp" || lower == r"$recycle.bin" || lower == "npm-cache"
+        || lower == "v3-cache" || lower == "inetcache" || lower == "d3dscache"
+        || lower == "dxcache" || lower == "glcache" || lower == "crashdumps" {
+        return .Some(.Cache)
+    }
+    .None
+}

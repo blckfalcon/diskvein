@@ -1,0 +1,37 @@
+namespace diskvein
+
+const USAGE: str = "usage: diskvein [--apparent] [DIR]\n\nScans DIR (default: $$HOME) and draws its disk usage as a treemap.\n"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost } {
+        let args = std.os.args()
+        let apparent = false
+        let path_arg = ""
+        let have_path = false
+        for i in 0..args.len() {
+            let arg = args[i]
+            if arg == "--help" || arg == "-h" {
+                let _ = std.sys.Stdio.write_out(USAGE) ?? ()
+                return 0
+            } else if arg == "--apparent" || arg == "-a" {
+                apparent = true
+            } else if !have_path {
+                path_arg = arg.clone()
+                have_path = true
+            }
+        }
+        let path = if have_path {
+            path_arg
+        } else {
+            std.sys.Env.var("HOME") ?? "."
+        }
+        let options = ScanOptions.defaults()
+        options.apparent = apparent
+        let tree = scan(path, options)
+        if !tree.root_ok {
+            std.sys.Stdio.eprintln("diskvein: cannot read $path")
+            return 1
+        }
+        run(move path, move tree)
+    }
+}

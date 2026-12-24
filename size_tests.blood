@@ -1,0 +1,25 @@
+namespace diskvein
+
+test "human_bytes uses binary units" {
+    assert human_bytes(0) == "0 B"
+    assert human_bytes(7) == "7 B"
+    assert human_bytes(12) == "12 B"
+    assert human_bytes(1024) == "1.0 KiB"
+    assert human_bytes(1536) == "1.5 KiB"
+    assert human_bytes(1493172224) == "1.4 GiB"
+    assert human_bytes(536870912) == "512 MiB"
+}
+
+test "human_bytes rolls over at 1023.5" {
+    assert human_bytes(1023) == "1023 B"
+    assert human_bytes(1048575) == "1.0 MiB"
+    assert human_bytes_short(1536) == "1.5KiB"
+    assert human_bytes_short(524288) == "512KiB"
+}
+
+test "human_count switches to metric suffixes" {
+    assert human_count(0) == "0"
+    assert human_count(9999) == "9999"
+    assert human_count(12000) == "12.0k"
+    assert human_count(2500000) == "2.5M"
+}

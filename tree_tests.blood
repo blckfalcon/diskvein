@@ -1,0 +1,50 @@
+namespace diskvein
+
+test "scan sums apparent file sizes and counts" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.test.TempDir.with_prefix("dv")?
+        defer std.test.TempDir.close_quiet(move t)
+        let sub = t.join("sub")?
+        std.sys.Fs.create_dir(sub)?
+        std.sys.write_text(t.join("a.bin")?, "0123456789")?
+        std.sys.write_text(t.join("sub/c.bin")?, "hello")?
+        let tree = scan(t.path(), ScanOptions { apparent: true, one_filesystem: true, dedup_hardlinks: true })
+        assert tree.root_ok
+        assert tree.total_bytes == 15
+        assert tree.total_files == 2
+        assert tree.nodes.len() == 4
+        let root = tree.nodes[tree.root]
+        assert root.bytes == 15 && root.files == 2
+        assert root.children.len() == 2
+    }
+}
+
+test "scan allocated size is positive for data files" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.test.TempDir.with_prefix("dv")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.write_text(t.join("a.bin")?, "some bytes that take a block")?
+        let tree = scan(t.path(), ScanOptions.defaults())
+        assert tree.root_ok
+        assert tree.total_bytes > 0
+        assert tree.total_files == 1
+        assert tree.nodes[1].bytes == tree.total_bytes
+    }
+}
+
+test "scan of a missing root reports failure" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tree = scan("/definitely/not/here/diskvein", ScanOptions.defaults())
+        assert !tree.root_ok
+        assert tree.total_bytes == 0
+    }
+}
+
+test "category_of_name classifies common directories" {
+    assert category_of_name("src") is .Some(.Code)
+    assert category_of_name(".git") is .Some(.Git)
+    assert category_of_name("Pictures") is .Some(.Media)
+    assert category_of_name(".cache") is .Some(.Cache)
+    assert category_of_name("node_modules") is .Some(.Cache)
+    assert category_of_name("random-folder") is .None
+}
