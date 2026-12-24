@@ -1,0 +1,40 @@
+namespace diskvein
+
+priv fn sample_state() -> State {
+    let nodes: Vec<Node> = [
+        Node { name: "root", kind: .Dir, bytes: 150, files: 2, children: [1, 2], category: .Other },
+        Node { name: "big", kind: .File, bytes: 100, files: 1, children: [], category: .Code },
+        Node { name: "small", kind: .File, bytes: 50, files: 1, children: [], category: .Other },
+    ]
+    State {
+        path: "/sample"
+        tree: Tree {
+            nodes
+            root: 0
+            path: "/sample"
+            total_bytes: 150
+            total_files: 2
+            unreadable: 0
+            root_ok: true
+        }
+    }
+}
+
+test "draw rebuilds tiles when the window is resized" {
+    let s = sample_state()
+    let w = ui.Scene.open<Msg>(64, 400.0, 300.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(s, mut sh, text, draw)
+    w.input_with(
+        mut s,
+        ui.Input.Resize { width: 800.0, height: 600.0 },
+        draw,
+        |mut st: State, move msg: Msg, move cmds: ui.Cmds<Msg>| {
+            on(mut st, move msg, mut cmds)
+            cmds
+        },
+    )
+    assert w.step_with(s, mut sh, text, draw) is .Rebuild { cause: .Viewport }
+}

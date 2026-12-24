@@ -11,9 +11,10 @@ pub struct State {
 pub fn draw(s: State, mut v: ui.View<Msg>) {
     let t = ui.Theme.dark()
     let bar_h: f32 = 40.0
-    let vp = v.vp()
-    let mosaic_h = if vp.h > bar_h { vp.h - bar_h } else { 0.0 }
-    let area = Rect { x: 0.0, y: 0.0, w: vp.w, h: mosaic_h }
+    let vw = v.width()
+    let vh = v.height()
+    let mosaic_h = if vh > bar_h { vh - bar_h } else { 0.0 }
+    let area = Rect { x: 0.0, y: 0.0, w: vw, h: mosaic_h }
     let tiles = layout(s.tree, s.tree.root, area, LayoutOptions {})
 
     let root_style = v.style(ui.Style { bg: .Some(t.bg) })
