@@ -21,7 +21,7 @@ priv fn sample_state() -> State {
 }
 
 test "draw rebuilds tiles when the window is resized" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
     let s = sample_state()
     let w = ui.Scene.open<Msg>(64, 400.0, 300.0)
     w.prefer(.Instant)
@@ -64,7 +64,7 @@ priv fn nested_state() -> State {
     }
 }
 
-priv fn scene_on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks } {
+priv fn scene_on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, SpaceStatvfs } {
     on(mut s, move msg, mut cmds)
     cmds
 }
@@ -89,7 +89,7 @@ priv fn tile_center(w: ui.Scene<Msg>, s: State, node: u64) -> (f32, f32) {
     (stack.x, stack.y)
 }
 
-priv fn click_at(mut s: State, mut w: ui.Scene<Msg>, x: f32, y: f32, mut sh: ui.FakeShell, text: ui.OutlineText) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks } {
+priv fn click_at(mut s: State, mut w: ui.Scene<Msg>, x: f32, y: f32, mut sh: ui.FakeShell, text: ui.OutlineText) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, SpaceStatvfs } {
     w.input_with(mut s, ui.Input.Move { x, y }, draw, scene_on)
     w.input_with(mut s, ui.Input.Down { x, y }, draw, scene_on)
     w.input_with(mut s, ui.Input.Up { x, y }, draw, scene_on)
@@ -97,7 +97,7 @@ priv fn click_at(mut s: State, mut w: ui.Scene<Msg>, x: f32, y: f32, mut sh: ui.
 }
 
 test "hover hits the deepest tile and leaves clear it" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
     let s = nested_state()
     let w = ui.Scene.open<Msg>(128, 800.0, 600.0)
     w.prefer(.Instant)
@@ -124,7 +124,7 @@ test "hover hits the deepest tile and leaves clear it" {
 }
 
 test "labels that do not fit are suppressed" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
     let long_nodes: Vec<Node> = [
         Node { name: "/sample", kind: .Dir, bytes: 100, files: 1, children: [1], category: .Other },
         Node { name: "this-is-an-extremely-long-file-name-that-cannot-possibly-fit-in-the-tile.txt", kind: .File, bytes: 100, files: 1, children: [], category: .Other },
@@ -158,7 +158,7 @@ test "labels that do not fit are suppressed" {
 }
 
 test "selection is unique, survives hover, and drawing highlights" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
     let s = nested_state()
     let w = ui.Scene.open<Msg>(128, 800.0, 600.0)
     w.prefer(.Instant)
@@ -177,7 +177,7 @@ test "selection is unique, survives hover, and drawing highlights" {
 }
 
 test "click directory zooms, click file selects, back and escape go up" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
     let s = nested_state()
     let w = ui.Scene.open<Msg>(128, 800.0, 600.0)
     w.prefer(.Instant)
@@ -215,7 +215,7 @@ test "click directory zooms, click file selects, back and escape go up" {
 }
 
 test "breadcrumbs follow view_root, jump works, arrows select" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
     let s = nested_state()
     let w = ui.Scene.open<Msg>(128, 800.0, 600.0)
     w.prefer(.Instant)
@@ -261,7 +261,7 @@ test "breadcrumbs follow view_root, jump works, arrows select" {
 }
 
 test "details text carries name, path, size, files, and root percentage" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
     let s = nested_state()
     let text = details_text(s.tree, 2)
     assert text.contains("deep.txt")
@@ -289,7 +289,7 @@ test "details text carries name, path, size, files, and root percentage" {
 }
 
 test "help and quit shortcuts" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
     let s = nested_state()
     let w = ui.Scene.open<Msg>(128, 800.0, 600.0)
     w.prefer(.Instant)
@@ -306,7 +306,7 @@ test "help and quit shortcuts" {
 }
 
 test "Space marks selected, ctrl-click marks tile, marks survive zoom and cover children" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
         let s = nested_state()
         let w = ui.Scene.open<Msg>(128, 800.0, 600.0)
         w.prefer(.Instant)
@@ -364,7 +364,7 @@ test "Space marks selected, ctrl-click marks tile, marks survive zoom and cover 
 }
 
 test "review panel lists marks, totals, free projection, and clear-all" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
         let s = nested_state()
         let w = ui.Scene.open<Msg>(128, 800.0, 600.0)
         w.prefer(.Instant)
@@ -391,8 +391,46 @@ test "review panel lists marks, totals, free projection, and clear-all" {
     }
 }
 
+test "space meter shows breakdown and excludes foreign marks from projections" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
+        let s = nested_state()
+        s.space = .Some(SpaceInfo { total: 1000, free: 400, available: 350 })
+        s.free_bytes = .Some(350u64)
+        s.marks.push(Mark { path: "/sample/sub/deep.txt", bytes: 100, files: 1, is_dir: false, on_volume: true })
+        s.marks.push(Mark { path: "/sample/top.txt", bytes: 30, files: 1, is_dir: false, on_volume: false })
+        let summary = space_summary(s.space ?? SpaceInfo { total: 0, free: 0, available: 0 }, s.marks)
+        assert summary.contains("${human_bytes(1000)} capacity")
+        assert summary.contains("${human_bytes(600)} used")
+        assert summary.contains("${human_bytes(350)} free")
+        assert summary.contains("${human_bytes(100)} reclaimable")
+        assert summary.contains("${human_bytes(450)} free after removal")
+        assert summary.contains("${human_bytes(30)} on other volumes not counted")
+        assert !summary.contains("${human_bytes(130)} reclaimable")
+
+        let w = ui.Scene.open<Msg>(128, 800.0, 600.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(s, mut sh, text, draw)
+        let shown = w.a11y.speak(ui.key("root").child("bar").child("space_summary"))
+        assert shown.contains("${human_bytes(1000)} capacity")
+        assert shown.contains("${human_bytes(600)} used")
+        assert shown.contains("${human_bytes(350)} free")
+
+        w.input_with(mut s, ui.Input.Key { key: .Char { ch: 99u32 } }, draw, scene_on)
+        assert s.review_open
+        let _ = w.step_with(s, mut sh, text, draw)
+        let panel = ui.key("root").child("main").child("review_panel")
+        let proj = w.a11y.speak(panel.child("free_proj"))
+        assert proj.contains("Projected free: ${human_bytes(450)}")
+        let detail = w.a11y.speak(panel.child("projection_detail"))
+        assert detail.contains("Reclaimable: ${human_bytes(100)}")
+        assert detail.contains("other volumes: ${human_bytes(30)}")
+    }
+}
+
 test "permanent removal needs confirmation, removes only marks, and re-measures free space" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
         let t = std.test.TempDir.with_prefix("dv-ui-remove")?
         defer std.test.TempDir.close_quiet(move t)
         let root = t.path()

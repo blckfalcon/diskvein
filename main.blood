@@ -3,7 +3,7 @@ namespace diskvein
 const USAGE: str = "usage: diskvein [--apparent] [DIR]\n\nScans DIR (default: $$HOME) and draws its disk usage as a treemap.\n"
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, ui.WindowHost } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, ui.WindowHost, SpaceStatvfs } {
         let args = std.os.args()
         let apparent = false
         let path_arg = ""

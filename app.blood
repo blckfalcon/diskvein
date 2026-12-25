@@ -40,6 +40,7 @@ pub struct State {
     pub review_open: bool = false
     pub removal_mode: RemovalMode = .Trash
     pub confirm_permanent: bool = false
+    pub space: Option<SpaceInfo> = .None
     pub free_bytes: Option<u64> = .None
     pub free_after: Option<u64> = .None
     pub last_removed: u64 = 0
@@ -48,6 +49,19 @@ pub struct State {
 
 pub fn view_root_of(s: State) -> u64 {
     if s.view_root < s.tree.nodes.len() { s.view_root } else { s.tree.root }
+}
+
+pub fn space_summary(space: SpaceInfo, marks: [Mark]) -> str {
+    let (reclaim, foreign) = mark_projection(marks)
+    let out = "${human_bytes(space.total)} capacity  ${human_bytes(SpaceInfo.used(space))} used  ${human_bytes(space.available)} free"
+    if reclaim > 0u64 {
+        let after = SpaceInfo.after_removing(space, reclaim)
+        out.push("  ${human_bytes(reclaim)} reclaimable  ${human_bytes(after.available)} free after removal")
+    }
+    if foreign > 0u64 {
+        out.push("  ${human_bytes(foreign)} on other volumes not counted")
+    }
+    out
 }
 
 pub fn details_text(tree: Tree, node: u64) -> str {
@@ -62,7 +76,7 @@ pub fn details_text(tree: Tree, node: u64) -> str {
 
 pub fn draw(s: State, mut v: ui.View<Msg>) {
     let t = ui.Theme.dark()
-    let bar_h: f32 = 40.0
+    let bar_h: f32 = 46.0
     let crumb_h: f32 = 28.0
     let footer_h: f32 = 54.0
     let help_h: f32 = if s.show_help { 92.0 } else { 0.0 }
@@ -77,7 +91,8 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     let tiles = layout(s.tree, vr, area, LayoutOptions {})
 
     let root_st = v.style(ui.Style { bg: .Some(t.bg) })
-    let bar_st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(14.0, 10.0) })
+    let bar_st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(14.0, 4.0) })
+    let track_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(70, 74, 82, 0.7)) })
     let crumb_st = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.xy(14.0, 3.0) })
     let footer_st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(14.0, 8.0) })
     let panel_st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.all(12.0) })
@@ -88,6 +103,10 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     let muted_st = v.style(ui.Style {
         color: .Some(t.muted)
         font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+    })
+    let meter_st = v.style(ui.Style {
+        color: .Some(t.muted)
+        font: ui.Font.sized(10.0, ui.FACE_REGULAR)
     })
     let mosaic_st = v.style(ui.Style { bg: .Some(t.bg) })
     let label_font = ui.Font.sized(12.0, ui.FACE_MEDIUM)
@@ -105,8 +124,9 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     let details = if detail_node is .Some(n) { details_text(s.tree, n) } else { "" }
 
     v.col("root", ui.Box { h: .Fill, style: root_st }) { mut v =>
-        v.row("bar", ui.Box { h: .Fixed(bar_h), style: bar_st, align: .Center }) { mut v =>
+        v.col("bar", ui.Box { h: .Fixed(bar_h), style: bar_st, gap: 1.0 }) { mut v =>
             v.text("title", title, title_st)
+            draw_space_meter(mut v, s, vw, track_st, meter_st)
         }
         v.row("crumbs", ui.Box { h: .Fixed(crumb_h), style: crumb_st, align: .Center, gap: 4.0 }) { mut v =>
             let chain = node_ancestors(s.tree, vr)
@@ -256,6 +276,39 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     }
 }
 
+priv fn draw_space_meter(mut v: ui.View<Msg>, s: State, vw: f32, track_st: ui.StyleId, muted_st: ui.StyleId) {
+    if s.space is .Some(space) {
+        let (reclaim, _) = mark_projection(s.marks)
+        v.text("space_summary", space_summary(space, s.marks), muted_st)
+        v.stack("space_bar", ui.Box { h: .Fixed(5.0), style: track_st }) { mut v =>
+            let track_w = if vw > 28.0 { vw - 28.0 } else { 0.0 }
+            let total = if space.total > 0u64 { space.total } else { 1u64 }
+            let used = std.num.min<u64>(SpaceInfo.used(space), total)
+            let reuse = std.num.min<u64>(reclaim, used)
+            let used_frac = (used.to_f64() / total.to_f64()).to_f32()
+            let keep_frac = (std.u64.saturating_sub(used, reuse).to_f64() / total.to_f64()).to_f32()
+            let used_w = track_w * used_frac
+            if used_w > 0.0 {
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(0.0, 0.0, used_w, 5.0)
+                    fill: ui.Color.srgb(210, 80, 80, 0.7)
+                })
+            }
+            let reclaim_w = track_w * (used_frac - keep_frac)
+            if reclaim_w > 0.0 {
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(track_w * keep_frac, 0.0, reclaim_w, 5.0)
+                    fill: ui.Color.srgb(70, 190, 120, 0.85)
+                })
+            }
+        }
+    } else if s.free_bytes is .Some(free) {
+        v.text("space_summary", "Free: ${human_bytes(free)}", muted_st)
+    } else {
+        v.text("space_summary", "Free space: not measured", muted_st)
+    }
+}
+
 priv fn draw_review_panel(mut v: ui.View<Msg>, s: State, w: f32, h: f32, panel_st: ui.StyleId, title_st: ui.StyleId, muted_st: ui.StyleId) {
     v.col("review_panel", ui.Box { w: .Fixed(w), h: .Fixed(h), style: panel_st, gap: 4.0 }) { mut v =>
         v.text("review_title", "Marked for removal", title_st)
@@ -272,11 +325,21 @@ priv fn draw_review_panel(mut v: ui.View<Msg>, s: State, w: f32, h: f32, panel_s
             v.text("mark_more", "+ ${s.marks.len() - shown} more", muted_st)
         }
         let (reclaim, foreign) = mark_projection(s.marks)
-        if s.free_bytes is .Some(free) {
+        let free_now: Option<u64> = if s.space is .Some(space) { .Some(space.available) }
+            else if s.free_bytes is .Some(f) { .Some(f) } else { .None }
+        if s.space is .Some(space) {
+            v.text("space_breakdown", space_summary(space, s.marks), muted_st)
+        }
+        if free_now is .Some(free) {
             if s.free_after is .Some(after) {
                 v.text("free_after", "Free after removal: ${human_bytes(after)}", muted_st)
             } else {
-                v.text("free_proj", "Free: ${human_bytes(free)}   Projected free: ${human_bytes(projected_free(free, reclaim))}", muted_st)
+                let projected = if s.space is .Some(space) {
+                    SpaceInfo.after_removing(space, reclaim).available
+                } else {
+                    projected_free(free, reclaim)
+                }
+                v.text("free_proj", "Free: ${human_bytes(free)}   Projected free: ${human_bytes(projected)}", muted_st)
             }
         } else {
             v.text("free_unknown", "Free space: not measured", muted_st)
@@ -404,7 +467,16 @@ priv fn toggle_node_mark(mut s: State, node: u64) needs { std.sys.Fs } {
     }
 }
 
-priv fn rescan_state(mut s: State) needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
+priv fn refresh_measured_space(mut s: State) needs { SpaceStatvfs } {
+    s.space = space_info(s.path)
+    if s.space is .Some(space) {
+        s.free_bytes = .Some(space.available)
+    } else {
+        s.free_bytes = measure_free_space(s.path)
+    }
+}
+
+priv fn rescan_state(mut s: State) needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks, SpaceStatvfs } {
     let vr_path = node_path(s.tree, view_root_of(s)) ?? s.path.clone()
     let sel_path: Option<str> = if s.selected is .Some(n) { node_path(s.tree, n) } else { .None }
     let fresh = scan(s.path, s.options)
@@ -421,12 +493,12 @@ priv fn rescan_state(mut s: State) needs { std.sys.Fs, std.os.Libc, std.tasks.Ta
     }
     s.hover = .None
     refresh_marks(mut s.marks, s.tree)
-    s.free_bytes = .None
+    refresh_measured_space(mut s)
     s.free_after = .None
     s.notice = "rescanned"
 }
 
-priv fn perform_removal(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks } {
+priv fn perform_removal(mut s: State) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, SpaceStatvfs } {
     if s.marks.is_empty() {
         s.notice = "nothing is marked"
         s.review_open = false
@@ -436,8 +508,7 @@ priv fn perform_removal(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.P
     let home = current_home()
     let mounts = current_mounts()
     let plan = plan_removal_checked(s.marks, s.path, home, mounts)
-    let before = measure_free_space(s.path)
-    s.free_bytes = before
+    refresh_measured_space(mut s)
     let trash_dir = if s.removal_mode is .Trash { trash_root() ?? "" } else { "" }
     let outcome = remove_targets(plan, s.removal_mode, trash_dir)
     s.last_removed = outcome.removed
@@ -455,12 +526,13 @@ priv fn perform_removal(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.P
     s.selected = .Some(view_root_of(s))
     s.hover = .None
     refresh_marks(mut s.marks, s.tree)
-    s.free_after = measure_free_space(s.path)
+    refresh_measured_space(mut s)
+    s.free_after = s.free_bytes
     s.confirm_permanent = false
     if s.marks.is_empty() { s.review_open = false }
 }
 
-pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks } {
+pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, SpaceStatvfs } {
     match move msg {
         .Noop => {}
         .Hover { node } => {
@@ -578,7 +650,13 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
                 } else {
                     s.review_open = true
                     s.confirm_permanent = false
-                    if s.free_bytes is .None { s.free_bytes = measure_free_space(s.path) }
+                    if s.free_bytes is .None {
+                        if s.space is .Some(space) {
+                            s.free_bytes = .Some(space.available)
+                        } else {
+                            refresh_measured_space(mut s)
+                        }
+                    }
                 }
             }
         }
@@ -615,9 +693,11 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
     }
 }
 
-pub fn run(move path: str, move tree: Tree) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks } {
+pub fn run(move path: str, move tree: Tree) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, SpaceStatvfs } {
     let vr = tree.root
-    ui.app.run("diskvein", 1180.0, 760.0, State { path, tree, view_root: vr }, draw,
+    let space = space_info(path)
+    let free_bytes: Option<u64> = if space is .Some(s) { .Some(s.available) } else { .None }
+    ui.app.run("diskvein", 1180.0, 760.0, State { path, tree, view_root: vr, space, free_bytes }, draw,
         |mut st: State, move msg: Msg, mut cmds: ui.Cmds<Msg>| {
             on(mut st, move msg, mut cmds)
         })

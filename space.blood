@@ -1,0 +1,197 @@
+namespace diskvein
+
+@repr(C)
+priv struct Statvfs {
+    f_bsize: u64 = 0
+    f_frsize: u64 = 0
+    f_blocks: u64 = 0
+    f_bfree: u64 = 0
+    f_bavail: u64 = 0
+    f_files: u64 = 0
+    f_ffree: u64 = 0
+    f_favail: u64 = 0
+    f_fsid: u64 = 0
+    f_flag: u64 = 0
+    f_namemax: u64 = 0
+    f_spare: [u64; 3] = [0, 0, 0]
+}
+
+priv extern service SpaceStatvfs {
+    fn statvfs(path: std.ffi.CStr, mut st: Statvfs) -> i32 fails { std.os.Errno } = "statvfs";
+}
+
+@derive(Copy, Eq, Show)
+pub struct SpaceInfo {
+    pub total: u64
+    pub free: u64
+    pub available: u64
+}
+
+pub fn SpaceInfo.used(s: SpaceInfo) -> u64 {
+    std.u64.saturating_sub(s.total, s.free)
+}
+
+pub fn SpaceInfo.after_removing(s: SpaceInfo, bytes: u64) -> SpaceInfo {
+    SpaceInfo {
+        total: s.total
+        free: std.num.min<u64>(std.u64.saturating_add(s.free, bytes), s.total)
+        available: std.num.min<u64>(std.u64.saturating_add(s.available, bytes), s.total)
+    }
+}
+
+pub fn space_info(path: str) -> Option<SpaceInfo> needs { SpaceStatvfs } {
+    provide { std.mem.Arena } {
+        let c = try { std.ffi.CStr.from_str(path)? } catch {
+            std.Malformed { .. } => return .None
+        }
+        let st = Statvfs {}
+        let rc = try { SpaceStatvfs.statvfs(c, mut st)? } catch {
+            std.os.Errno { .. } => return .None
+        }
+        if rc != 0 { return .None }
+        let block = if st.f_frsize == 0 { st.f_bsize } else { st.f_frsize }
+        .Some(SpaceInfo {
+            total: std.u64.saturating_mul(st.f_blocks, block)
+            free: std.u64.saturating_mul(st.f_bfree, block)
+            available: std.u64.saturating_mul(st.f_bavail, block)
+        })
+    }
+}
+
+pub fn measure_free_space(path: str) -> Option<u64> needs { SpaceStatvfs } {
+    if space_info(path) is .Some(space) { .Some(space.available) } else { .None }
+}
+
+@derive(Eq, Show)
+pub struct Mount {
+    pub source: str
+    pub point: str
+    pub fstype: str
+    pub options: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum Attribution {
+    Scanned
+    Other
+    Unknown
+}
+
+pub fn parse_mounts(table: str) -> Vec<Mount> {
+    let out: Vec<Mount> = []
+    for line in table.lines() {
+        let cols: Vec<str> = []
+        for part in line.split(" ") {
+            if !part.is_empty() { cols.push(part.clone()) }
+        }
+        if cols.len() >= 4u64 {
+            out.push(Mount {
+                source: unescape_octal(cols[0u64])
+                point: unescape_octal(cols[1u64])
+                fstype: cols[2u64].clone()
+                options: cols[3u64].clone()
+            })
+        }
+    }
+    out
+}
+
+priv fn unescape_octal(field: str) -> str {
+    if !field.contains("\\") { return field.clone() }
+    let out = ""
+    let start = 0u64
+    let i = 0u64
+    while i < field.len() {
+        if field.byte(i) == 92u8 && i + 3u64 < field.len() {
+            let a = field.byte(i + 1u64)
+            let b = field.byte(i + 2u64)
+            let c = field.byte(i + 3u64)
+            if a >= 48u8 && a <= 55u8 && b >= 48u8 && b <= 55u8 && c >= 48u8 && c <= 55u8 {
+                if i > start { out.push(field[start..i]) }
+                let value = (a - 48u8).to_u64() * 64u64 + (b - 48u8).to_u64() * 8u64 + (c - 48u8).to_u64()
+                std.text.push_scalar(mut out, value.to_u32())
+                i += 4u64
+                start = i
+                continue
+            }
+        }
+        i += 1u64
+    }
+    if start < field.len() { out.push(field[start..field.len()]) }
+    out
+}
+
+priv fn covering(mounts: [Mount], path: str) -> Option<u64> {
+    let p = std.path.normalize(path)
+    let best: Option<u64> = .None
+    let best_len = 0u64
+    for i in 0..mounts.len() {
+        let point = std.path.normalize(mounts[i].point)
+        if path_within(p, point) && (best is .None || point.len() > best_len) {
+            best = .Some(i)
+            best_len = point.len()
+        }
+    }
+    best
+}
+
+priv fn is_snapshot(m: Mount) -> bool {
+    let point = std.path.normalize(m.point)
+    if point == "/.snapshots" || point.ends_with("/.snapshots") { return true }
+    for option in m.options.split(",") {
+        if option.starts_with("subvol=") && option.contains("snapshots") { return true }
+    }
+    false
+}
+
+priv fn same_mount_volume(own: Mount, other: Mount) -> bool {
+    if std.path.normalize(own.point) == std.path.normalize(other.point) { return true }
+    own.source == other.source && own.fstype == other.fstype && !is_snapshot(other)
+}
+
+pub fn attribution_in(mounts: [Mount], root: str, path: str) -> Attribution {
+    let own = covering(mounts, root)
+    let other = covering(mounts, path)
+    match own {
+        .Some(oi) => match other {
+            .Some(pi) => {
+                if same_mount_volume(mounts[oi], mounts[pi]) { .Scanned } else { .Other }
+            }
+            .None => .Unknown
+        }
+        .None => .Unknown
+    }
+}
+
+priv fn read_mount_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+pub fn mount_table_text() -> Option<str> needs { std.sys.Fs } {
+    if read_mount_file("/proc/self/mounts") is .Some(text) {
+        .Some(text)
+    } else {
+        read_mount_file("/proc/mounts")
+    }
+}
+
+pub fn current_mount_table() -> Option<Vec<Mount>> needs { std.sys.Fs } {
+    if mount_table_text() is .Some(text) { .Some(parse_mounts(text)) } else { .None }
+}
+
+pub fn attribution(root: str, path: str) -> Attribution needs { std.sys.Fs } {
+    if current_mount_table() is .Some(mounts) {
+        if !mounts.is_empty() { return attribution_in(mounts, root, path) }
+    }
+    let rs = try { std.sys.Fs.stat(root)? } catch { std.sys.IoError { .. } => return .Unknown }
+    let ps = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return .Unknown }
+    if rs.dev == ps.dev { .Scanned } else { .Unknown }
+}
+
+pub fn same_volume(root: str, path: str) -> bool needs { std.sys.Fs } {
+    attribution(root, path) is .Scanned
+}

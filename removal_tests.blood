@@ -43,7 +43,7 @@ test "plan blocks refused paths and drops nested covered marks" {
 }
 
 test "permanent removal deletes marked paths and leaves neighbours intact" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
         let t = std.test.TempDir.with_prefix("dv-remove")?
         defer std.test.TempDir.close_quiet(move t)
         let root = t.path()
@@ -94,7 +94,7 @@ test "trash mode moves a marked file into the trash directory" {
 }
 
 test "guard_target refuses a symlink resolving outside the scanned root" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
         let t = std.test.TempDir.with_prefix("dv-link")?
         defer std.test.TempDir.close_quiet(move t)
         let root = t.join("root")?
@@ -112,9 +112,16 @@ test "guard_target refuses a symlink resolving outside the scanned root" {
     }
 }
 
-test "df output parsing yields free bytes" {
-    let text = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 100000 40000 60000 40% /\n"
-    assert parse_df_free(text) is .Some(61440000u64)
-    assert parse_df_free("bad") is .None
-    assert parse_df_free("Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 1 1 x 1% /\n") is .None
+test "statvfs free space matches measured volume" {
+    provide { SpaceStatvfs } {
+        let maybe = space_info("/")
+        assert maybe is .Some(_)
+        if maybe is .Some(space) {
+            assert space.total > 0u64
+            assert space.free <= space.total
+            assert space.available <= space.free
+            assert SpaceInfo.used(space) + space.free == space.total
+            assert measure_free_space("/") is .Some(_)
+        }
+    }
 }

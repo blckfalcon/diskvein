@@ -125,56 +125,16 @@ pub fn plan_removal_checked(marks: [Mark], root: str, home: Option<str>, mounts:
     RemovalPlan { targets: plan.targets, covered: plan.covered, blocked: all_blocked }
 }
 
-pub fn same_volume(root: str, path: str) -> bool needs { std.sys.Fs } {
-    let rs = try { std.sys.Fs.stat(root)? } catch { std.sys.IoError { .. } => return false }
-    let ps = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
-    rs.dev == ps.dev
-}
-
 pub fn current_home() -> Option<str> needs { std.sys.Env } {
     std.sys.Env.var("HOME")
 }
 
 pub fn current_mounts() -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
-    let text = try { std.sys.Fs.read_text("/proc/mounts")? } catch {
-        std.sys.IoError { .. } => return out
-        std.Malformed { .. } => return out
-    }
-    for line in text.lines() {
-        let cols: Vec<str> = []
-        for part in line.split(" ") {
-            if !part.is_empty() { cols.push(part.clone()) }
-        }
-        if cols.len() >= 2u64 { out.push(cols[1u64].clone()) }
+    if current_mount_table() is .Some(mounts) {
+        for m in mounts { out.push(m.point.clone()) }
     }
     out
-}
-
-pub fn parse_df_free(output: str) -> Option<u64> {
-    let lines = output.lines()
-    if lines.len() < 2u64 { return .None }
-    let cols: Vec<str> = []
-    for part in lines[1u64].split(" ") {
-        if !part.is_empty() { cols.push(part.clone()) }
-    }
-    if cols.len() < 4u64 { return .None }
-    let kb = try { std.num.parse_u64(cols[3u64])? } catch {
-        std.Malformed { .. } => return .None
-        std.Overflow { .. } => return .None
-    }
-    .Some(kb * 1024u64)
-}
-
-pub fn measure_free_space(path: str) -> Option<u64> needs { std.sys.Process } {
-    let cmd = std.sys.command("df")
-    std.sys.arg(mut cmd, "-Pk")
-    std.sys.arg(mut cmd, path)
-    let output = try { std.sys.Process.run(cmd)? } catch {
-        std.sys.IoError { .. } => return .None
-        std.sys.Nonzero { .. } => return .None
-    }
-    parse_df_free(output.stdout)
 }
 
 pub fn trash_root() -> Option<str> needs { std.sys.Env } {
