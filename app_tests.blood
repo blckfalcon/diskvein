@@ -476,7 +476,7 @@ test "location picker draws Home first and accepts a folder path" {
         assert !s.location_error.is_empty()
         assert s.path == root_a && s.marks.len() == 1u64
 
-        let field = panel.child("location_path")
+        let field = panel.child("location_actions").child("location_path")
         ui.dispatch_with(mut w, mut s, Msg.LocationPath { value: "" }, draw, scene_on)
         w.input_with(mut s, ui.Input.Focus { id: field }, draw, scene_on)
         let _ = w.step_with(s, mut sh, text, draw)
@@ -498,6 +498,30 @@ test "location picker draws Home first and accepts a folder path" {
         assert s.free_after is .None
         assert s.space is .Some(_)
         assert s.notice.contains("opened")
+    }
+}
+
+test "location button toggles the picker with pointer clicks" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
+        let s = sample_state()
+        let w = ui.Scene.open<Msg>(128, 800.0, 600.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(s, mut sh, text, draw)
+        let btn = w.rect_of(ui.key("root").child("crumbs").child("open_location")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        let x = btn.x + btn.w * 0.5
+        let y = btn.y + btn.h * 0.5
+        w.input_with(mut s, ui.Input.Move { x, y }, draw, scene_on)
+        let _ = w.step_with(s, mut sh, text, draw)
+        w.input_with(mut s, ui.Input.Down { x, y }, draw, scene_on)
+        w.input_with(mut s, ui.Input.Up { x, y }, draw, scene_on)
+        assert s.location_open
+        let _ = w.step_with(s, mut sh, text, draw)
+        w.input_with(mut s, ui.Input.Move { x, y }, draw, scene_on)
+        w.input_with(mut s, ui.Input.Down { x, y }, draw, scene_on)
+        w.input_with(mut s, ui.Input.Up { x, y }, draw, scene_on)
+        assert !s.location_open
     }
 }
 

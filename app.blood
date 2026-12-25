@@ -158,7 +158,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             draw_space_meter(mut v, s, vw, track_st, meter_st)
         }
         v.row("crumbs", ui.Box { h: .Fixed(crumb_h), style: crumb_st, align: .Center, gap: 4.0 }) { mut v =>
-            v.button("open_location", "Location…", Msg.OpenLocation)
+            draw_location_button(mut v, s.location_open)
             v.text("location_sep", "›", muted_st)
             let chain = node_ancestors(s.tree, vr)
             for i in 0..chain.len() {
@@ -180,7 +180,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         }
         v.row("main", ui.Box { h: .Fixed(mosaic_h) }) { mut v =>
             if s.location_open {
-                draw_location_panel(mut v, s, location_w, mosaic_h, panel_st, title_st, muted_st)
+                draw_location_panel(mut v, s, location_w, mosaic_h, panel_st, t)
             }
             v.stack("mosaic", ui.Box { w: .Fixed(mosaic_w), h: .Fixed(mosaic_h), style: mosaic_st }) { mut v =>
                 for tile in tiles {
@@ -347,10 +347,107 @@ priv fn draw_space_meter(mut v: ui.View<Msg>, s: State, vw: f32, track_st: ui.St
     }
 }
 
-priv fn draw_location_panel(mut v: ui.View<Msg>, s: State, w: f32, h: f32, panel_st: ui.StyleId, title_st: ui.StyleId, muted_st: ui.StyleId) {
+priv fn paint_folder_icon(mut c: ui.canvas.Ctx, ink: ui.Color) {
+    let st = ui.canvas.StrokeStyle { width: 1.3, ink, caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(2.0, 3.2), ui.canvas.Pt.new(5.0, 3.2), st)
+    c.line(ui.canvas.Pt.new(5.0, 3.2), ui.canvas.Pt.new(6.2, 4.6), st)
+    c.line(ui.canvas.Pt.new(6.2, 4.6), ui.canvas.Pt.new(11.0, 4.6), st)
+    c.line(ui.canvas.Pt.new(11.0, 4.6), ui.canvas.Pt.new(11.0, 10.2), st)
+    c.line(ui.canvas.Pt.new(11.0, 10.2), ui.canvas.Pt.new(2.0, 10.2), st)
+    c.line(ui.canvas.Pt.new(2.0, 10.2), ui.canvas.Pt.new(2.0, 3.2), st)
+}
+
+priv fn paint_caret_icon(mut c: ui.canvas.Ctx, ink: ui.Color, up: bool) {
+    let st = ui.canvas.StrokeStyle { width: 1.5, ink, caps: ui.CAP_ROUND }
+    if up {
+        c.line(ui.canvas.Pt.new(2.2, 7.0), ui.canvas.Pt.new(5.5, 3.7), st)
+        c.line(ui.canvas.Pt.new(5.5, 3.7), ui.canvas.Pt.new(8.8, 7.0), st)
+    } else {
+        c.line(ui.canvas.Pt.new(2.2, 4.0), ui.canvas.Pt.new(5.5, 7.3), st)
+        c.line(ui.canvas.Pt.new(5.5, 7.3), ui.canvas.Pt.new(8.8, 4.0), st)
+    }
+}
+
+priv fn draw_folder_icon(mut v: ui.View<Msg>, key: str, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: 13.0, h: 13.0 }, |mut c| { paint_folder_icon(mut c, ink) })
+    v.decorative()
+}
+
+priv fn draw_caret_icon(mut v: ui.View<Msg>, key: str, ink: ui.Color, up: bool) {
+    v.canvas_static(key, ui.Size { w: 11.0, h: 11.0 }, |mut c| { paint_caret_icon(mut c, ink, up) })
+    v.decorative()
+}
+
+priv fn draw_location_button(mut v: ui.View<Msg>, open: bool) {
+    let accent = ui.Color.srgb(220, 38, 38, 1.0)
+    let bright = ui.Color.srgb(244, 244, 245, 1.0)
+    let white = ui.Color.srgb(255, 255, 255, 1.0)
+    let chip = ui.Color.srgb(27, 27, 32, 1.0)
+    let chip_hi = ui.Color.srgb(35, 35, 41, 1.0)
+    let surface = ui.Color.srgb(24, 24, 27, 1.0)
+    let bg = if open { ui.Color.over_srgb(surface, accent, 0.16) } else { chip }
+    let hover_bg = if open { ui.Color.over_srgb(ui.Color.srgb(34, 34, 39, 1.0), accent, 0.18) } else { chip_hi }
+    let pressed_bg = if open { ui.Color.over_srgb(ui.Color.srgb(40, 40, 46, 1.0), accent, 0.22) } else { ui.Color.srgb(43, 43, 50, 1.0) }
+    let border = if open { accent.with_alpha(0.75) } else { ui.Color.srgb(44, 44, 50, 1.0) }
+    let hover_border = if open { accent } else { ui.Color.srgb(63, 63, 70, 1.0) }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(hover_bg)
+        pressed_bg: .Some(pressed_bg)
+        border_w: 1.0
+        border: .Some(border)
+        hover_border: .Some(hover_border)
+        pressed_border: .Some(hover_border)
+        radius: 7.0
+        pad: ui.Insets { left: 4.0, top: 0.0, right: 7.0, bottom: 0.0 }
+    })
+    let tile_bg = if open { accent } else { ui.Color.over_srgb(chip, accent, 0.22) }
+    let tile_hover = if open { ui.Color.srgb(239, 68, 68, 1.0) } else { ui.Color.over_srgb(chip_hi, accent, 0.34) }
+    let tile_st = v.style(ui.Style {
+        bg: .Some(tile_bg)
+        hover_bg: .Some(tile_hover)
+        radius: 4.5
+        inherit_hover: true
+    })
+    let fg_st = v.style(ui.Style {
+        color: .Some(bright)
+        hover_color: .Some(white)
+        inherit_hover: true
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    })
+    let tile_ic = if open { white } else { ui.Color.srgb(248, 113, 113, 1.0) }
+    let div_st = v.style(ui.Style {
+        bg: .Some(if open { accent.with_alpha(0.45) } else { ui.Color.srgb(52, 52, 60, 1.0) })
+    })
+    let caret = if open { ui.Color.srgb(252, 165, 165, 1.0) } else { ui.Color.srgb(161, 161, 170, 1.0) }
+    v.row("open_location", ui.Box { w: .Hug, h: .Fixed(24.0), style: st, align: .Center, gap: 5.0 }) { mut v =>
+        v.row("tile", ui.Box { w: .Fixed(17.0), h: .Fixed(17.0), style: tile_st, align: .Center, justify: .Center }) { mut v =>
+            draw_folder_icon(mut v, "ic", tile_ic)
+        }
+        v.text("lbl", "Location", fg_st)
+        v.rect("div", ui.Box { w: .Fixed(1.0), h: .Fixed(11.0), style: div_st })
+        draw_caret_icon(mut v, "caret", caret, open)
+    }
+    v.on_click(Msg.OpenLocation)
+    v.describe(if open { ui.EXPANDED } else { 0u8 }, "")
+}
+
+priv fn draw_location_panel(mut v: ui.View<Msg>, s: State, w: f32, h: f32, panel_st: ui.StyleId, t: ui.Theme) {
+    let accent = ui.Color.srgb(220, 38, 38, 1.0)
+    let title_st = v.style(ui.Style {
+        color: .Some(t.text)
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+    })
+    let hint_st = v.style(ui.Style {
+        color: .Some(t.subtle)
+        font: ui.Font.sized(10.5, ui.FACE_REGULAR)
+    })
+    let error_st = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(252, 165, 165, 1.0))
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+    })
     v.col("location_panel", ui.Box { w: .Fixed(w), h: .Fixed(h), style: panel_st, gap: 4.0 }) { mut v =>
         v.text("location_title", "Open location", title_st)
-        v.text("locations_label", "Locations", muted_st)
         for i in 0..s.volumes.len() {
             let volume = s.volumes[i]
             let label = if volume.device == "Home directory" {
@@ -360,19 +457,71 @@ priv fn draw_location_panel(mut v: ui.View<Msg>, s: State, w: f32, h: f32, panel
             } else {
                 "${volume.point}  ${volume.device}"
             }
+            let selected = i == s.volume_highlight
+            let face = if selected { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }
+            let row_st = v.style(ui.Style {
+                font: ui.Font.sized(12.0, face)
+                pad: ui.Insets.xy(8.0, 0.0)
+                radius: 5.0
+                bg: .Some(if selected { ui.Color.srgb(34, 34, 39, 1.0) } else { ui.Color.clear() })
+                hover_bg: .Some(if selected { ui.Color.srgb(41, 41, 47, 1.0) } else { ui.Color.srgb(29, 29, 34, 1.0) })
+                pressed_bg: .Some(ui.Color.srgb(44, 44, 51, 1.0))
+                color: .Some(if selected { ui.Color.srgb(228, 228, 231, 1.0) } else { ui.Color.srgb(161, 161, 170, 1.0) })
+                hover_color: .Some(t.text)
+                pressed_color: .Some(t.text)
+            })
             let key = "volume_${i}"
-            v.button(key, label, Msg.PickVolume { index: i })
+            v.button_box(key, label, .Fill, .Fixed(26.0), row_st, Msg.PickVolume { index: i })
         }
-        v.text("path_label", "Folder path", muted_st)
-        v.field("location_path", "Folder path", s.location_path, ui.FieldSpec { h: .Fixed(30.0) }, |move value| Msg.LocationPath { value })
-        v.row("location_actions", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
-            v.button("location_open", "Open", Msg.SubmitLocation)
-            v.button("location_cancel", "Cancel", Msg.CloseLocation)
+        v.row("location_actions", ui.Box { h: .Fixed(30.0), align: .Center, gap: 6.0 }) { mut v =>
+            let field_id = v.scope_id().child("location_path")
+            let field_st = v.style(ui.Style {
+                pad: ui.Insets.xy(9.0, 5.0)
+                radius: 5.0
+                focus_for: field_id
+                bg: .Some(ui.Color.srgb(17, 17, 19, 1.0))
+                border_w: 1.0
+                border: .Some(ui.Color.srgb(42, 42, 48, 1.0))
+                hover_border: .Some(ui.Color.srgb(63, 63, 70, 1.0))
+                pressed_border: .Some(accent.with_alpha(0.65))
+                color: .Some(t.text)
+            })
+            v.field("location_path", "Folder path", s.location_path, ui.FieldSpec { h: .Fixed(30.0), font: .Some(ui.Font.sized(12.0, ui.FACE_REGULAR)), style: field_st }, |move value| Msg.LocationPath { value })
+            let open_st = v.style(ui.Style {
+                font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+                text_trim: ui.TextTrim.Cap
+                pad: ui.Insets.xy(12.0, 0.0)
+                radius: 5.0
+                bg: .Some(ui.Color.over_srgb(t.surface, accent, 0.22))
+                hover_bg: .Some(ui.Color.over_srgb(t.surface, accent, 0.30))
+                pressed_bg: .Some(ui.Color.over_srgb(t.surface, accent, 0.36))
+                border_w: 1.0
+                border: .Some(accent.with_alpha(0.55))
+                hover_border: .Some(accent.with_alpha(0.9))
+                pressed_border: .Some(accent)
+                color: .Some(ui.Color.srgb(252, 165, 165, 1.0))
+                hover_color: .Some(ui.Color.srgb(254, 226, 226, 1.0))
+                pressed_color: .Some(ui.Color.srgb(255, 255, 255, 1.0))
+            })
+            let cancel_st = v.style(ui.Style {
+                font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+                text_trim: ui.TextTrim.Cap
+                pad: ui.Insets.xy(10.0, 0.0)
+                radius: 5.0
+                bg: .Some(ui.Color.clear())
+                hover_bg: .Some(ui.Color.srgb(31, 31, 36, 1.0))
+                pressed_bg: .Some(ui.Color.srgb(38, 38, 44, 1.0))
+                color: .Some(t.muted)
+                hover_color: .Some(t.text)
+                pressed_color: .Some(t.text)
+            })
+            v.button_box("location_open", "Open", .Hug, .Fixed(30.0), open_st, Msg.SubmitLocation)
+            v.button_box("location_cancel", "Cancel", .Hug, .Fixed(30.0), cancel_st, Msg.CloseLocation)
         }
         if !s.location_error.is_empty() {
-            v.text("location_error", s.location_error, muted_st)
+            v.text("location_error", s.location_error, error_st)
         }
-        v.text("location_hint", "Enter opens the path or highlighted mount", muted_st)
+        v.text("location_hint", "Enter opens the path or highlighted mount", hint_st)
     }
 }
 
@@ -804,7 +953,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
             .SubmitLocation => submit_location(mut s)
             .Activate => submit_location(mut s)
             .PickVolume { index } => pick_volume(mut s, index)
-            .CloseLocation => {
+            .CloseLocation | .OpenLocation => {
                 s.location_open = false
                 s.location_error = ""
             }
