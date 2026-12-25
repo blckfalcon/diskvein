@@ -375,7 +375,7 @@ test "review panel lists marks, totals, free projection, and clear-all" {
         s.free_bytes = .Some(1000u64)
         let _ = w.step_with(s, mut sh, text, draw)
         w.input_with(mut s, ui.Input.Key { key: .Char { ch: 99u32 } }, draw, scene_on)
-        assert s.review_open
+        assert !s.review.is_closed()
         let _ = w.step_with(s, mut sh, text, draw)
         let panel = ui.key("root").child("main").child("review_panel")
         let totals = w.a11y.speak(panel.child("review_totals"))
@@ -384,6 +384,16 @@ test "review panel lists marks, totals, free projection, and clear-all" {
         assert proj.contains("Projected free: ${human_bytes(900)}")
         let legend = w.a11y.speak(panel.child("legend"))
         assert legend.contains("marked") && legend.contains("covered")
+        assert s.review is .Choosing { mode: .Trash }
+        ui.dispatch_with(mut w, mut s, Msg.SetMode { mode: .Permanent }, draw, scene_on)
+        assert s.review is .Choosing { mode: .Permanent }
+        ui.dispatch_with(mut w, mut s, Msg.CommitRemoval, draw, scene_on)
+        assert s.review is .Confirming
+        ui.dispatch_with(mut w, mut s, Msg.Escape, draw, scene_on)
+        assert s.review is .Choosing { mode: .Permanent }
+        ui.dispatch_with(mut w, mut s, Msg.CloseReview, draw, scene_on)
+        assert s.review.is_closed()
+        ui.dispatch_with(mut w, mut s, Msg.OpenReview, draw, scene_on)
         ui.dispatch_with(mut w, mut s, Msg.ClearMarks, draw, scene_on)
         assert s.marks.is_empty()
         let _ = w.step_with(s, mut sh, text, draw)
@@ -418,7 +428,7 @@ test "space meter shows breakdown and excludes foreign marks from projections" {
         assert shown.contains("${human_bytes(350)} free")
 
         w.input_with(mut s, ui.Input.Key { key: .Char { ch: 99u32 } }, draw, scene_on)
-        assert s.review_open
+        assert !s.review.is_closed()
         let _ = w.step_with(s, mut sh, text, draw)
         let panel = ui.key("root").child("main").child("review_panel")
         let proj = w.a11y.speak(panel.child("free_proj"))
@@ -445,8 +455,7 @@ test "permanent removal needs confirmation, removes only marks, and re-measures 
         assert node != NO_NODE
         let target = mark_node(s.tree, node, true) ?? Mark { path: "", bytes: 0, files: 0, is_dir: false }
         s.marks.push(target)
-        s.review_open = true
-        s.removal_mode = .Permanent
+        s.review = .Choosing { mode: .Permanent }
         s.free_bytes = measure_free_space(s.path)
 
         let w = ui.Scene.open<Msg>(128, 800.0, 600.0)
@@ -456,18 +465,18 @@ test "permanent removal needs confirmation, removes only marks, and re-measures 
         let _ = w.step_with(s, mut sh, text, draw)
 
         ui.dispatch_with(mut w, mut s, Msg.CommitRemoval, draw, scene_on)
-        assert s.confirm_permanent
+        assert s.review is .Confirming
         assert (std.sys.Fs.exists(doomed) ?? false)
         let _ = w.step_with(s, mut sh, text, draw)
         let warning = ui.key("root").child("main").child("review_panel").child("confirm_warning")
         assert w.a11y.speak(warning).contains("Delete permanently")
 
         ui.dispatch_with(mut w, mut s, Msg.CancelConfirm, draw, scene_on)
-        assert !s.confirm_permanent && s.marks.len() == 1u64
+        assert s.review is .Choosing { mode: .Permanent } && s.marks.len() == 1u64
 
         ui.dispatch_with(mut w, mut s, Msg.CommitRemoval, draw, scene_on)
         ui.dispatch_with(mut w, mut s, Msg.ConfirmRemoval, draw, scene_on)
-        assert !s.confirm_permanent
+        assert s.review.is_closed()
         assert !(std.sys.Fs.exists(doomed) ?? true)
         assert (std.sys.Fs.exists(keep) ?? false)
         assert s.free_after is .Some(_)

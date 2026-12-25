@@ -28,6 +28,21 @@ pub enum Msg {
 @derive(Copy, Eq, Show)
 pub enum Dir { Left, Right, Up, Down }
 
+@derive(Copy, Eq, Show)
+pub enum Review {
+    Closed
+    Choosing { mode: RemovalMode }
+    Confirming
+}
+
+pub fn Review.is_closed(r: Review) -> bool {
+    match r {
+        .Closed => true
+        .Choosing { .. } => false
+        .Confirming => false
+    }
+}
+
 pub struct State {
     pub path: str
     pub tree: Tree
@@ -37,9 +52,7 @@ pub struct State {
     pub show_help: bool = false
     pub notice: str = ""
     pub marks: Vec<Mark> = []
-    pub review_open: bool = false
-    pub removal_mode: RemovalMode = .Trash
-    pub confirm_permanent: bool = false
+    pub review: Review = .Closed
     pub space: Option<SpaceInfo> = .None
     pub free_bytes: Option<u64> = .None
     pub free_after: Option<u64> = .None
@@ -84,7 +97,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     let vh = v.height()
     let used_h = bar_h + crumb_h + footer_h + help_h
     let mosaic_h = if vh > used_h { vh - used_h } else { 0.0 }
-    let panel_w: f32 = if s.review_open { 300.0 } else { 0.0 }
+    let panel_w: f32 = if s.review.is_closed() { 0.0 } else { 300.0 }
     let mosaic_w = if vw > panel_w { vw - panel_w } else { 0.0 }
     let vr = view_root_of(s)
     let area = Rect { x: 0.0, y: 0.0, w: mosaic_w, h: mosaic_h }
@@ -229,7 +242,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             let hit_tiles = tiles.clone()
             let current_hover = s.hover
             v.on_input(|move e| input_reply(hit_tiles.view_of(), move e, current_hover))
-            if s.review_open {
+            if !s.review.is_closed() {
                 draw_review_panel(mut v, s, panel_w, mosaic_h, panel_st, title_st, muted_st)
             }
         }
@@ -348,7 +361,7 @@ priv fn draw_review_panel(mut v: ui.View<Msg>, s: State, w: f32, h: f32, panel_s
             v.text("projection_detail", "Reclaimable: ${human_bytes(reclaim)}   other volumes: ${human_bytes(foreign)}", muted_st)
         }
         v.text("legend", "Legend: marked (amber)  covered (dim)", muted_st)
-        if s.confirm_permanent {
+        if s.review is .Confirming {
             v.text("confirm_warning", "Delete permanently? This cannot be undone.", title_st)
             v.button("confirm_delete", "Confirm delete", Msg.ConfirmRemoval)
             v.button("cancel_delete", "Cancel", Msg.CancelConfirm)
@@ -498,19 +511,18 @@ priv fn rescan_state(mut s: State) needs { std.sys.Fs, std.os.Libc, std.tasks.Ta
     s.notice = "rescanned"
 }
 
-priv fn perform_removal(mut s: State) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, SpaceStatvfs } {
+priv fn perform_removal(mut s: State, mode: RemovalMode) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, SpaceStatvfs } {
     if s.marks.is_empty() {
         s.notice = "nothing is marked"
-        s.review_open = false
-        s.confirm_permanent = false
+        s.review = .Closed
         return
     }
     let home = current_home()
     let mounts = current_mounts()
     let plan = plan_removal_checked(s.marks, s.path, home, mounts)
     refresh_measured_space(mut s)
-    let trash_dir = if s.removal_mode is .Trash { trash_root() ?? "" } else { "" }
-    let outcome = remove_targets(plan, s.removal_mode, trash_dir)
+    let trash_dir = if mode is .Trash { trash_root() ?? "" } else { "" }
+    let outcome = remove_targets(plan, mode, trash_dir)
     s.last_removed = outcome.removed
     if outcome.failed > 0u64 {
         s.notice = "removed ${outcome.removed}, failed ${outcome.failed}: ${outcome.error}"
@@ -528,11 +540,102 @@ priv fn perform_removal(mut s: State) needs { std.sys.Fs, std.sys.Env, std.os.Li
     refresh_marks(mut s.marks, s.tree)
     refresh_measured_space(mut s)
     s.free_after = s.free_bytes
-    s.confirm_permanent = false
-    if s.marks.is_empty() { s.review_open = false }
+    s.review = if s.marks.is_empty() { .Closed } else { .Choosing { mode } }
+}
+
+priv fn review_commit(mut s: State) -> bool needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, SpaceStatvfs } {
+    match s.review {
+        .Closed => false
+        .Choosing { mode } => {
+            if mode is .Permanent {
+                s.review = .Confirming
+            } else {
+                perform_removal(mut s, mode)
+            }
+            true
+        }
+        .Confirming => {
+            perform_removal(mut s, .Permanent)
+            true
+        }
+    }
+}
+
+priv fn step_review(mut s: State, move msg: Msg) -> bool needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, SpaceStatvfs } {
+    match move msg {
+        .OpenReview => {
+            if s.review.is_closed() {
+                if s.marks.is_empty() {
+                    s.notice = "nothing is marked"
+                } else {
+                    s.review = .Choosing { mode: .Trash }
+                    if s.free_bytes is .None {
+                        if s.space is .Some(space) {
+                            s.free_bytes = .Some(space.available)
+                        } else {
+                            refresh_measured_space(mut s)
+                        }
+                    }
+                }
+            }
+            true
+        }
+        .CloseReview => {
+            s.review = .Closed
+            true
+        }
+        .Escape => match s.review {
+            .Confirming => {
+                s.review = .Choosing { mode: .Permanent }
+                true
+            }
+            .Choosing { .. } => {
+                s.review = .Closed
+                true
+            }
+            .Closed => false
+        }
+        .Activate => review_commit(mut s),
+        .CommitRemoval => {
+            if s.marks.is_empty() {
+                s.notice = "nothing is marked"
+            } else {
+                let _ = review_commit(mut s)
+            }
+            true
+        }
+        .ConfirmRemoval => {
+            if s.review is .Confirming {
+                perform_removal(mut s, .Permanent)
+            }
+            true
+        }
+        .CancelConfirm => {
+            if s.review is .Confirming {
+                s.review = .Choosing { mode: .Permanent }
+            }
+            true
+        }
+        .ClearMarks => {
+            clear_marks(mut s.marks)
+            if s.review is .Confirming {
+                s.review = .Choosing { mode: .Permanent }
+            }
+            s.notice = "marks cleared"
+            true
+        }
+        .SetMode { mode } => {
+            if !s.review.is_closed() {
+                s.review = .Choosing { mode }
+            }
+            true
+        }
+        _ => false
+    }
 }
 
 pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, SpaceStatvfs } {
+    if step_review(mut s, move msg) { return }
     match move msg {
         .Noop => {}
         .Hover { node } => {
@@ -555,7 +658,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
             }
         }
         .Mark { node } => {
-            if !s.review_open && !s.confirm_permanent {
+            if s.review.is_closed() {
                 if node != NO_NODE && node < s.tree.nodes.len() {
                     s.selected = .Some(node)
                 }
@@ -563,14 +666,14 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
             }
         }
         .Jump { node } => {
-            if !s.review_open && node < s.tree.nodes.len() {
+            if s.review.is_closed() && node < s.tree.nodes.len() {
                 s.view_root = node
                 s.selected = .Some(node)
                 s.hover = .None
             }
         }
         .Arrow { dir } => {
-            if !s.review_open && !s.confirm_permanent {
+            if s.review.is_closed() {
                 let vr = view_root_of(s)
                 if navigate(s.tree, vr, s.selected, dir) is .Some(node) {
                     s.selected = .Some(node)
@@ -579,7 +682,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
             }
         }
         .Up => {
-            if !s.review_open && !s.confirm_permanent {
+            if s.review.is_closed() {
                 let vr = view_root_of(s)
                 if vr != s.tree.root {
                     if node_parent(s.tree, vr) is .Some(parent) {
@@ -591,18 +694,14 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
             }
         }
         .Home => {
-            if !s.review_open && !s.confirm_permanent {
+            if s.review.is_closed() {
                 s.view_root = s.tree.root
                 s.selected = .Some(s.tree.root)
                 s.hover = .None
             }
         }
         .Escape => {
-            if s.confirm_permanent {
-                s.confirm_permanent = false
-            } else if s.review_open {
-                s.review_open = false
-            } else if s.show_help {
+            if s.show_help {
                 s.show_help = false
             } else {
                 let vr = view_root_of(s)
@@ -616,79 +715,31 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
             }
         }
         .MarkSelected => {
-            if !s.review_open && !s.confirm_permanent {
+            if s.review.is_closed() {
                 if s.selected is .Some(node) { toggle_node_mark(mut s, node) }
             }
         }
         .ToggleHelp => { s.show_help = !s.show_help }
         .Quit => cmds.quit()
         .Activate => {
-            if s.confirm_permanent {
-                s.confirm_permanent = false
-                perform_removal(mut s)
-            } else if s.review_open {
-                if s.removal_mode is .Permanent && !s.confirm_permanent {
-                    s.confirm_permanent = true
-                } else {
-                    perform_removal(mut s)
-                }
-            } else {
-                let vr = view_root_of(s)
-                if s.selected is .Some(node) && node < s.tree.nodes.len() {
-                    let n = s.tree.nodes[node]
-                    if n.kind == .Dir && !n.children.is_empty() && node != vr {
-                        s.view_root = node
-                        s.hover = .None
-                    }
+            let vr = view_root_of(s)
+            if s.selected is .Some(node) && node < s.tree.nodes.len() {
+                let n = s.tree.nodes[node]
+                if n.kind == .Dir && !n.children.is_empty() && node != vr {
+                    s.view_root = node
+                    s.hover = .None
                 }
             }
         }
-        .OpenReview => {
-            if !s.review_open {
-                if s.marks.is_empty() {
-                    s.notice = "nothing is marked"
-                } else {
-                    s.review_open = true
-                    s.confirm_permanent = false
-                    if s.free_bytes is .None {
-                        if s.space is .Some(space) {
-                            s.free_bytes = .Some(space.available)
-                        } else {
-                            refresh_measured_space(mut s)
-                        }
-                    }
-                }
-            }
-        }
-        .CloseReview => {
-            s.review_open = false
-            s.confirm_permanent = false
-        }
-        .ClearMarks => {
-            clear_marks(mut s.marks)
-            s.confirm_permanent = false
-            s.notice = "marks cleared"
-        }
-        .SetMode { mode } => {
-            s.removal_mode = mode
-            s.confirm_permanent = false
-        }
-        .CommitRemoval => {
-            if s.marks.is_empty() {
-                s.notice = "nothing is marked"
-            } else if s.removal_mode is .Permanent && !s.confirm_permanent {
-                s.confirm_permanent = true
-            } else {
-                perform_removal(mut s)
-            }
-        }
-        .ConfirmRemoval => {
-            s.confirm_permanent = false
-            perform_removal(mut s)
-        }
-        .CancelConfirm => { s.confirm_permanent = false }
+        .OpenReview => {}
+        .CloseReview => {}
+        .ClearMarks => {}
+        .SetMode { mode: _ } => {}
+        .CommitRemoval => {}
+        .ConfirmRemoval => {}
+        .CancelConfirm => {}
         .Rescan => {
-            if !s.review_open && !s.confirm_permanent { rescan_state(mut s) }
+            if s.review.is_closed() { rescan_state(mut s) }
         }
     }
 }
