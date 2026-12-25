@@ -111,8 +111,11 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         v.row("crumbs", ui.Box { h: .Fixed(crumb_h), style: crumb_st, align: .Center, gap: 4.0 }) { mut v =>
             let chain = node_ancestors(s.tree, vr)
             for i in 0..chain.len() {
+                if i > 0u64 {
+                    v.text("crumb_sep_${i}", "›", muted_st)
+                }
                 let id = chain[i]
-                let label = "${s.tree.nodes[id].name} /"
+                let label = s.tree.nodes[id].name.clone()
                 let key = "crumb_${i}"
                 v.button(key, label, Msg.Jump { node: id })
             }

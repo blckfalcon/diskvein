@@ -230,6 +230,11 @@ test "breadcrumbs follow view_root, jump works, arrows select" {
     assert w.a11y.speak(crumb_1).contains("sub")
     let crumb_0 = ui.key("root").child("crumbs").child("crumb_0")
     assert w.a11y.speak(crumb_0).contains("/sample")
+    let crumb_sep = ui.key("root").child("crumbs").child("crumb_sep_1")
+    let sr = w.rect_of(crumb_sep) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert sr.w > 0.0 && sr.h > 0.0
+    assert !w.a11y.speak(crumb_0).contains("/ /")
+    assert !w.a11y.speak(crumb_1).contains("sub /")
     let r = w.rect_of(crumb_0) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
     if r.w > 0.0 && r.h > 0.0 {
         let x = r.x + r.w * 0.5
