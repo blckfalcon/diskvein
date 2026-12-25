@@ -26,6 +26,36 @@ test "space info breakdown and projection saturate at capacity" {
     assert capped.free == 1000u64 && capped.available == 1000u64
 }
 
+test "volume discovery filters virtual mounts, dedupes points, and does not probe space" {
+    let table = "/dev/nvme0n1p2 / ext4 rw 0 0\n/dev/nvme0n1p2 /home ext4 rw 0 0\nproc /proc proc rw 0 0\nsysfs /sys sysfs rw 0 0\ntmpfs /run tmpfs rw 0 0\n/dev/sdb1 /mnt/data ext4 rw 0 0\n/dev/sdc1 /mnt/my\\040disk ext4 rw 0 0\n/dev/sde1 /pool/.snapshots btrfs rw,subvol=@snapshots 0 0\nauto /net autofs rw,automounted 0 0\n/dev/sdb1 /mnt/data ext4 rw 0 0\n"
+    let roots = volume_roots_in(parse_mounts(table))
+    assert roots.len() == 4u64
+    assert roots[0u64].point == "/" && roots[0u64].device == "/dev/nvme0n1p2"
+    assert roots[1u64].point == "/home"
+    assert roots[2u64].point == "/mnt/data" && roots[2u64].device == "/dev/sdb1"
+    assert roots[3u64].point == "/mnt/my disk"
+    for v in roots { assert v.space is .None }
+}
+
+test "location roots put Home first unless a mount already sits there" {
+    let volumes: Vec<Volume> = [
+        Volume { point: "/", device: "/dev/root", space: .None },
+        Volume { point: "/mnt/data", device: "/dev/sdb1", space: .None },
+    ]
+    let locations = location_roots(volumes, .Some("/home/user"))
+    assert locations.len() == 3u64
+    assert locations[0u64].point == "/home/user"
+    assert locations[0u64].device == "Home directory"
+    assert locations[0u64].space is .None
+    assert locations[1u64].point == "/"
+    let existing: Vec<Volume> = [
+        Volume { point: "/home/user", device: "/dev/home", space: .None },
+    ]
+    let same = location_roots(existing, .Some("/home/user"))
+    assert same.len() == 1u64
+    assert same[0u64].device == "/dev/home"
+}
+
 test "space_info measures the scanned volume without subprocesses" {
     provide { std.sys.Host, std.os.Libc, SpaceStatvfs } {
         let t = std.test.TempDir.with_prefix("dv-space")?

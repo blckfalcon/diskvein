@@ -23,7 +23,7 @@ pub fn main() -> u8 {
         let path = if have_path {
             path_arg
         } else {
-            std.sys.Env.var("HOME") ?? "."
+            default_location()
         }
         let options = ScanOptions.defaults()
         options.apparent = apparent

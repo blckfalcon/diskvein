@@ -439,6 +439,116 @@ test "space meter shows breakdown and excludes foreign marks from projections" {
     }
 }
 
+test "location picker draws Home first and accepts a folder path" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
+        let t = std.test.TempDir.with_prefix("dv-location")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root_a = t.join("a")?
+        let root_b = t.join("b")?
+        std.sys.Fs.make_dir_all(root_a)?
+        std.sys.Fs.make_dir_all(root_b)?
+        std.sys.write_text(std.path.join(root_a, "old.txt"), "old")?
+        std.sys.write_text(std.path.join(root_b, "keep.txt"), "keep")?
+        let options = ScanOptions { apparent: true, one_filesystem: true, dedup_hardlinks: true }
+        let tree_a = scan(root_a, options)
+        let s = State { path: root_a.clone(), tree: tree_a, view_root: 0 }
+        s.selected = .Some(0)
+        s.hover = .Some(0)
+        s.last_removed = 4
+        s.marks.push(Mark { path: std.path.join(root_a, "old.txt"), bytes: 3, files: 1, is_dir: false, on_volume: true })
+
+        let w = ui.Scene.open<Msg>(128, 800.0, 600.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(s, mut sh, text, draw)
+
+        w.input_with(mut s, ui.Input.Key { key: .Char { ch: 118u32 } }, draw, scene_on)
+        assert s.location_open
+        let _ = w.step_with(s, mut sh, text, draw)
+        let panel = ui.key("root").child("main").child("location_panel")
+        assert w.a11y.speak(panel.child("location_title")).contains("Open location")
+        assert w.rect_of(panel) is .Some(_)
+
+        ui.dispatch_with(mut w, mut s, Msg.LocationPath { value: "relative/path" }, draw, scene_on)
+        ui.dispatch_with(mut w, mut s, Msg.SubmitLocation, draw, scene_on)
+        assert s.location_open
+        assert !s.location_error.is_empty()
+        assert s.path == root_a && s.marks.len() == 1u64
+
+        let field = panel.child("location_path")
+        ui.dispatch_with(mut w, mut s, Msg.LocationPath { value: "" }, draw, scene_on)
+        w.input_with(mut s, ui.Input.Focus { id: field }, draw, scene_on)
+        let _ = w.step_with(s, mut sh, text, draw)
+        w.input_with(mut s, ui.Input.Commit { text: root_b.clone(), composed: false }, draw, scene_on)
+        assert s.location_path == root_b
+        ui.dispatch_with(mut w, mut s, Msg.SubmitLocation, draw, scene_on)
+
+        let want = std.path.resolve(root_b) ?? root_b.clone()
+        assert !s.location_open
+        assert s.path == want
+        assert s.tree.path == want
+        assert resolve_path(s.tree, std.path.join(root_b, "keep.txt")) is .Some(_)
+        assert s.marks.is_empty()
+        assert s.selected is .None
+        assert s.hover is .None
+        assert s.view_root == s.tree.root
+        assert s.review.is_closed()
+        assert s.last_removed == 0u64
+        assert s.free_after is .None
+        assert s.space is .Some(_)
+        assert s.notice.contains("opened")
+    }
+}
+
+test "Enter on the location picker opens the highlighted default Home row" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
+        let t = std.test.TempDir.with_prefix("dv-location-home")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root_a = t.join("a")?
+        let root_b = t.join("home")?
+        std.sys.Fs.make_dir_all(root_a)?
+        std.sys.Fs.make_dir_all(root_b)?
+        std.sys.write_text(std.path.join(root_b, "file.txt"), "home")?
+        let tree_a = scan(root_a, ScanOptions { apparent: true, one_filesystem: true, dedup_hardlinks: true })
+        let s = State { path: root_a.clone(), tree: tree_a, view_root: 0 }
+        s.marks.push(Mark { path: root_a.clone(), bytes: 1, files: 0, is_dir: true, on_volume: true })
+        s.location_open = true
+        s.volumes = [Volume { point: root_b.clone(), device: "Home directory", space: .None }]
+        let w = ui.Scene.open<Msg>(128, 800.0, 600.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(s, mut sh, text, draw)
+        let panel = ui.key("root").child("main").child("location_panel")
+        let home = w.a11y.speak(panel.child("volume_0"))
+        assert home.contains("Home") && home.contains("home")
+        ui.dispatch_with(mut w, mut s, Msg.Activate, draw, scene_on)
+        let want = std.path.resolve(root_b) ?? root_b.clone()
+        assert s.path == want
+        assert !s.location_open
+        assert s.marks.is_empty()
+        assert s.selected is .None
+        assert resolve_path(s.tree, std.path.join(root_b, "file.txt")) is .Some(_)
+    }
+}
+
+test "home is the default location" {
+    provide { std.sys.Host } {
+        if current_home() is .Some(home) && !home.is_empty() {
+            assert default_location() == home
+        } else {
+            assert default_location() == "."
+        }
+        if current_home() is .Some(home) {
+            let expanded = expand_location("~/docs")
+            if !home.is_empty() {
+                assert expanded == std.path.join(home, "docs")
+            }
+        }
+    }
+}
+
 test "permanent removal needs confirmation, removes only marks, and re-measures free space" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
         let t = std.test.TempDir.with_prefix("dv-ui-remove")?

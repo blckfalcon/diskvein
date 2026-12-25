@@ -144,6 +144,106 @@ priv fn is_snapshot(m: Mount) -> bool {
     false
 }
 
+@derive(Eq, Show)
+pub struct Volume {
+    pub point: str
+    pub device: str
+    pub space: Option<SpaceInfo> = .None
+}
+
+priv fn is_virtual_fs(fstype: str) -> bool {
+    match fstype {
+        "autofs" | "binfmt_misc" | "bpf" | "cgroup" | "cgroup2" | "configfs"
+        | "debugfs" | "devpts" | "devtmpfs" | "efivarfs" | "fuse.gvfsd-fuse"
+        | "fuse.portal" | "fusectl" | "gvfsd-fuse" | "hugetlbfs" | "mqueue"
+        | "nsfs" | "overlay" | "proc" | "pstore" | "ramfs" | "securityfs"
+        | "sysfs" | "tmpfs" | "tracefs" => true
+        _ => false
+    }
+}
+
+pub fn is_volume_candidate(m: Mount) -> bool {
+    if is_snapshot(m) { return false }
+    for option in m.options.split(",") {
+        if option == "automounted" || option.starts_with("autofs") { return false }
+    }
+    if m.point.starts_with("/proc") || m.point.starts_with("/sys") || m.point.starts_with("/dev") {
+        return false
+    }
+    !is_virtual_fs(m.fstype)
+}
+
+pub fn volume_roots_in(mounts: [Mount]) -> Vec<Volume> {
+    let points: Vec<str> = []
+    let out: Vec<Volume> = []
+    for mount in mounts {
+        if !is_volume_candidate(mount) { continue }
+        if points.contains(mount.point) { continue }
+        points.push(mount.point.clone())
+        out.push(Volume {
+            point: mount.point.clone()
+            device: mount.source.clone()
+            space: .None
+        })
+    }
+    out.sort_by { a, b => std.text.cmp(a.point, b.point) }
+    out
+}
+
+pub fn volume_roots() -> Vec<Volume> needs { std.sys.Fs } {
+    if current_mount_table() is .Some(mounts) { volume_roots_in(mounts) } else { [] }
+}
+
+pub fn location_roots(volumes: [Volume], home: Option<str>) -> Vec<Volume> {
+    let out: Vec<Volume> = []
+    let have_home = home is .Some(h) && !h.is_empty()
+    if have_home {
+        let h = home ?? ""
+        let target = std.path.normalize(h)
+        let found = for v in volumes {
+            if std.path.normalize(v.point) == target { break true }
+        } else { false }
+        if !found {
+            out.push(Volume { point: h.clone(), device: "Home directory", space: .None })
+        }
+    }
+    for v in volumes {
+        out.push(Volume {
+            point: v.point.clone()
+            device: v.device.clone()
+            space: v.space
+        })
+    }
+    out.sort_by { a, b => std.text.cmp(std.text.lower(a.point), std.text.lower(b.point)) }
+    if have_home {
+        let target = std.path.normalize(home ?? "")
+        let at = 0u64
+        for i in 0..out.len() {
+            if out[i].device == "Home directory" && std.path.normalize(out[i].point) == target {
+                at = i
+                break
+            }
+        }
+        if at > 0u64 {
+            let picked = Volume {
+                point: out[at].point.clone()
+                device: out[at].device.clone()
+                space: out[at].space
+            }
+            let _ = out.remove(at) ?? picked
+            let ordered: Vec<Volume> = []
+            ordered.push(picked)
+            for v in move out { ordered.push(v) }
+            return ordered
+        }
+    }
+    out
+}
+
+pub fn discover_locations() -> Vec<Volume> needs { std.sys.Fs, std.sys.Env } {
+    location_roots(volume_roots(), current_home())
+}
+
 priv fn same_mount_volume(own: Mount, other: Mount) -> bool {
     if std.path.normalize(own.point) == std.path.normalize(other.point) { return true }
     own.source == other.source && own.fstype == other.fstype && !is_snapshot(other)

@@ -1,6 +1,6 @@
 namespace diskvein
 
-@derive(Copy, Eq)
+@derive(Eq)
 pub enum Msg {
     Noop
     Hover { node: u64 }
@@ -23,6 +23,11 @@ pub enum Msg {
     ConfirmRemoval
     CancelConfirm
     Rescan
+    OpenLocation
+    CloseLocation
+    LocationPath { value: str }
+    SubmitLocation
+    PickVolume { index: u64 }
 }
 
 @derive(Copy, Eq, Show)
@@ -58,6 +63,15 @@ pub struct State {
     pub free_after: Option<u64> = .None
     pub last_removed: u64 = 0
     pub options: ScanOptions = ScanOptions { apparent: false, one_filesystem: true, dedup_hardlinks: true }
+    pub location_open: bool = false
+    pub location_path: str = ""
+    pub location_error: str = ""
+    pub volumes: Vec<Volume> = []
+    pub volume_highlight: u64 = 0
+}
+
+pub fn default_location() -> str needs { std.sys.Env } {
+    if current_home() is .Some(home) && !home.is_empty() { home } else { "." }
 }
 
 pub fn view_root_of(s: State) -> u64 {
@@ -98,7 +112,9 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     let used_h = bar_h + crumb_h + footer_h + help_h
     let mosaic_h = if vh > used_h { vh - used_h } else { 0.0 }
     let panel_w: f32 = if s.review.is_closed() { 0.0 } else { 300.0 }
-    let mosaic_w = if vw > panel_w { vw - panel_w } else { 0.0 }
+    let location_w: f32 = if s.location_open { 340.0 } else { 0.0 }
+    let side_w = panel_w + location_w
+    let mosaic_w = if vw > side_w { vw - side_w } else { 0.0 }
     let vr = view_root_of(s)
     let area = Rect { x: 0.0, y: 0.0, w: mosaic_w, h: mosaic_h }
     let tiles = layout(s.tree, vr, area, LayoutOptions {})
@@ -142,6 +158,8 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             draw_space_meter(mut v, s, vw, track_st, meter_st)
         }
         v.row("crumbs", ui.Box { h: .Fixed(crumb_h), style: crumb_st, align: .Center, gap: 4.0 }) { mut v =>
+            v.button("open_location", "Location…", Msg.OpenLocation)
+            v.text("location_sep", "›", muted_st)
             let chain = node_ancestors(s.tree, vr)
             for i in 0..chain.len() {
                 if i > 0u64 {
@@ -156,11 +174,14 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         if s.show_help {
             v.col("help", ui.Box { h: .Fixed(help_h), style: footer_st, gap: 2.0 }) { mut v =>
                 v.text("help_keys", "? toggle help   q / Cmd+Q / Ctrl+Q quit   Esc / Backspace up   Home scan root", muted_st)
-                v.text("help_nav", "Arrows select tiles   Click directory to zoom   Click file to select   Enter open/confirm", muted_st)
+                v.text("help_nav", "Arrows select tiles   Click to zoom/select   Enter open/confirm   v location", muted_st)
                 v.text("help_mark", "Space marks selected   Ctrl/Cmd+click marks tile   c review   r rescan", muted_st)
             }
         }
         v.row("main", ui.Box { h: .Fixed(mosaic_h) }) { mut v =>
+            if s.location_open {
+                draw_location_panel(mut v, s, location_w, mosaic_h, panel_st, title_st, muted_st)
+            }
             v.stack("mosaic", ui.Box { w: .Fixed(mosaic_w), h: .Fixed(mosaic_h), style: mosaic_st }) { mut v =>
                 for tile in tiles {
                     let fill = if tile.others {
@@ -281,6 +302,10 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         v.key(.Char { ch: 63u32 }, ui.Mods { shift: true }, Msg.ToggleHelp)
         v.key(.Char { ch: 99u32 }, ui.Mods {}, Msg.OpenReview)
         v.key(.Char { ch: 114u32 }, ui.Mods {}, Msg.Rescan)
+        v.key(.Char { ch: 118u32 }, ui.Mods {}, Msg.OpenLocation)
+        v.key(.Char { ch: 108u32 }, ui.Mods {}, Msg.OpenLocation)
+        v.key(.Char { ch: 111u32 }, ui.Mods { cmd: true }, Msg.OpenLocation)
+        v.key(.Char { ch: 111u32 }, ui.Mods { ctrl: true }, Msg.OpenLocation)
         v.key(.Char { ch: 112u32 }, ui.Mods {}, Msg.SetMode { mode: .Permanent })
         v.key(.Char { ch: 116u32 }, ui.Mods {}, Msg.SetMode { mode: .Trash })
         v.key(.Char { ch: 113u32 }, ui.Mods {}, Msg.Quit)
@@ -319,6 +344,35 @@ priv fn draw_space_meter(mut v: ui.View<Msg>, s: State, vw: f32, track_st: ui.St
         v.text("space_summary", "Free: ${human_bytes(free)}", muted_st)
     } else {
         v.text("space_summary", "Free space: not measured", muted_st)
+    }
+}
+
+priv fn draw_location_panel(mut v: ui.View<Msg>, s: State, w: f32, h: f32, panel_st: ui.StyleId, title_st: ui.StyleId, muted_st: ui.StyleId) {
+    v.col("location_panel", ui.Box { w: .Fixed(w), h: .Fixed(h), style: panel_st, gap: 4.0 }) { mut v =>
+        v.text("location_title", "Open location", title_st)
+        v.text("locations_label", "Locations", muted_st)
+        for i in 0..s.volumes.len() {
+            let volume = s.volumes[i]
+            let label = if volume.device == "Home directory" {
+                "Home  ${volume.point}"
+            } else if volume.device.is_empty() {
+                volume.point.clone()
+            } else {
+                "${volume.point}  ${volume.device}"
+            }
+            let key = "volume_${i}"
+            v.button(key, label, Msg.PickVolume { index: i })
+        }
+        v.text("path_label", "Folder path", muted_st)
+        v.field("location_path", "Folder path", s.location_path, ui.FieldSpec { h: .Fixed(30.0) }, |move value| Msg.LocationPath { value })
+        v.row("location_actions", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+            v.button("location_open", "Open", Msg.SubmitLocation)
+            v.button("location_cancel", "Cancel", Msg.CloseLocation)
+        }
+        if !s.location_error.is_empty() {
+            v.text("location_error", s.location_error, muted_st)
+        }
+        v.text("location_hint", "Enter opens the path or highlighted mount", muted_st)
     }
 }
 
@@ -480,6 +534,112 @@ priv fn toggle_node_mark(mut s: State, node: u64) needs { std.sys.Fs } {
     }
 }
 
+pub fn expand_location(raw: str) -> str needs { std.sys.Env } {
+    let text = std.text.trim(raw)
+    if text == "~" { return current_home() ?? "~" }
+    if text.starts_with("~/") {
+        if current_home() is .Some(home) {
+            let rest = text[2..text.len()].clone()
+            return std.path.join(home, rest)
+        }
+    }
+    text.clone()
+}
+
+pub fn resolve_location(raw: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let expanded = expand_location(raw)
+    if expanded.is_empty() || !expanded.starts_with("/") { return .None }
+    let resolved = try { std.path.resolve(expanded)? } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let meta = try { std.sys.Fs.stat(resolved)? } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if meta.kind != .Dir { return .None }
+    .Some(resolved)
+}
+
+pub fn open_location_path(mut s: State, raw: str) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, SpaceStatvfs } {
+    let path = if resolve_location(raw) is .Some(p) {
+        p
+    } else {
+        s.location_error = "cannot open that directory"
+        return false
+    }
+    let fresh = scan(path, s.options)
+    if !fresh.root_ok {
+        s.location_error = "cannot read ${path}"
+        return false
+    }
+    s.path = path.clone()
+    s.tree = fresh
+    s.view_root = s.tree.root
+    s.hover = .None
+    s.selected = .None
+    clear_marks(mut s.marks)
+    s.review = .Closed
+    s.show_help = false
+    s.last_removed = 0
+    s.notice = "opened ${path}"
+    s.location_open = false
+    s.location_path = ""
+    s.location_error = ""
+    refresh_measured_space(mut s)
+    s.free_after = .None
+    true
+}
+
+priv fn show_location_picker(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    s.review = .Closed
+    s.location_open = true
+    s.location_path = ""
+    s.location_error = ""
+    s.volumes = discover_locations()
+    s.volume_highlight = 0
+}
+
+priv fn submit_location(mut s: State)
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, SpaceStatvfs } {
+    let typed = std.text.trim(s.location_path)
+    if !typed.is_empty() {
+        let raw = s.location_path.clone()
+        let _ = open_location_path(mut s, raw)
+        return
+    }
+    if s.volumes.is_empty() {
+        s.location_error = "enter a folder path"
+        return
+    }
+    let index = if s.volume_highlight < s.volumes.len() { s.volume_highlight } else { 0u64 }
+    let point = s.volumes[index].point.clone()
+    let _ = open_location_path(mut s, point)
+}
+
+priv fn pick_volume(mut s: State, index: u64)
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, SpaceStatvfs } {
+    if index >= s.volumes.len() { return }
+    s.volume_highlight = index
+    let point = s.volumes[index].point.clone()
+    let _ = open_location_path(mut s, point)
+}
+
+priv fn move_volume_highlight(mut s: State, dir: Dir) {
+    if s.volumes.is_empty() { return }
+    match dir {
+        .Left | .Up => {
+            if s.volume_highlight == 0u64 {
+                s.volume_highlight = s.volumes.len() - 1u64
+            } else {
+                s.volume_highlight -= 1u64
+            }
+        }
+        .Right | .Down => {
+            s.volume_highlight = (s.volume_highlight + 1u64) % s.volumes.len()
+        }
+    }
+}
+
 priv fn refresh_measured_space(mut s: State) needs { SpaceStatvfs } {
     s.space = space_info(s.path)
     if s.space is .Some(space) {
@@ -635,7 +795,30 @@ priv fn step_review(mut s: State, move msg: Msg) -> bool needs { std.sys.Fs, std
 }
 
 pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, SpaceStatvfs } {
-    if step_review(mut s, move msg) { return }
+    if s.location_open {
+        match move msg {
+            .LocationPath { value } => {
+                s.location_path = value
+                s.location_error = ""
+            }
+            .SubmitLocation => submit_location(mut s)
+            .Activate => submit_location(mut s)
+            .PickVolume { index } => pick_volume(mut s, index)
+            .CloseLocation => {
+                s.location_open = false
+                s.location_error = ""
+            }
+            .Escape => {
+                s.location_open = false
+                s.location_error = ""
+            }
+            .Arrow { dir } => move_volume_highlight(mut s, dir)
+            .Quit => cmds.quit()
+            _ => {}
+        }
+        return
+    }
+    if step_review(mut s, msg.clone()) { return }
     match move msg {
         .Noop => {}
         .Hover { node } => {
@@ -741,6 +924,13 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         .Rescan => {
             if s.review.is_closed() { rescan_state(mut s) }
         }
+        .OpenLocation => {
+            if s.review.is_closed() { show_location_picker(mut s) }
+        }
+        .CloseLocation => {}
+        .LocationPath { value: _ } => {}
+        .SubmitLocation => {}
+        .PickVolume { index: _ } => {}
     }
 }
 
