@@ -270,13 +270,13 @@ test "macos developer leftovers are reclaimable and its risks are not" {
 test "windows caches and sync folders are recognized" {
     for (name, reason) in [
         ("Temp", Reclaim.Temporary)
-        ("CrashDumps", Reclaim.Temporary)
-        ("npm-cache", Reclaim.Regenerable)
-        ("v3-cache", Reclaim.Regenerable)
-        ("INetCache", Reclaim.Regenerable)
-        ("D3DSCache", Reclaim.Regenerable)
-        ("DXCache", Reclaim.Regenerable)
-        ("$$Recycle.Bin", Reclaim.Trash)
+        ("CrashDumps", .Temporary)
+        ("npm-cache", .Regenerable)
+        ("v3-cache", .Regenerable)
+        ("INetCache", .Regenerable)
+        ("D3DSCache", .Regenerable)
+        ("DXCache", .Regenerable)
+        ("$$Recycle.Bin", .Trash)
     ] {
         assert reclaim_of(name, .Other, []) == .Some(reason)
         assert category_of_name(name) is .Some(.Cache)

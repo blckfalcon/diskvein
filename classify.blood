@@ -139,7 +139,7 @@ pub fn category_of_name(name: str) -> Option<Category> {
     .None
 }
 
-fn has_sibling(siblings: [str], wanted: str) -> bool {
+priv fn has_sibling(siblings: [str], wanted: str) -> bool {
     for name in siblings {
         if name == wanted { return true }
     }
@@ -172,8 +172,11 @@ pub fn classify_tree(mut tree: Tree) {
     let include_hidden = tree.include_hidden
     let root = tree.root
     let root_siblings = visible_child_names(tree, root, include_hidden)
-    let kids = tree.nodes[root].children.clone()
-    for child in kids {
+    let count = tree.nodes[root].children.len()
+    let i = 0u64
+    while i < count {
+        let child = tree.nodes[root].children[i]
+        i += 1u64
         if tree.nodes[child].kind != .Dir {
             tree.nodes[child].category = .Other
             tree.nodes[child].reclaim = .None
@@ -193,8 +196,11 @@ priv fn classify_children(mut tree: Tree, dir_id: u64, include_hidden: bool) {
     let parent_cat = tree.nodes[dir_id].category
     let parent_rec = tree.nodes[dir_id].reclaim
     let siblings = visible_child_names(tree, dir_id, include_hidden)
-    let kids = tree.nodes[dir_id].children.clone()
-    for child in kids {
+    let count = tree.nodes[dir_id].children.len()
+    let i = 0u64
+    while i < count {
+        let child = tree.nodes[dir_id].children[i]
+        i += 1u64
         if tree.nodes[child].kind != .Dir {
             tree.nodes[child].category = parent_cat
             tree.nodes[child].reclaim = parent_rec
@@ -236,7 +242,7 @@ priv fn visible_child_names(tree: Tree, parent: u64, include_hidden: bool) -> Ve
     out
 }
 
-fn has_child_named(tree: Tree, parent: u64, wanted: str, include_hidden: bool) -> bool {
+priv fn has_child_named(tree: Tree, parent: u64, wanted: str, include_hidden: bool) -> bool {
     for child in tree.nodes[parent].children {
         if !include_hidden && tree.nodes[child].hidden { continue }
         if tree.nodes[child].name == wanted { return true }

@@ -49,7 +49,7 @@ pub enum Review {
 pub fn Review.is_closed(r: Review) -> bool {
     match r {
         .Closed => true
-        .Choosing { .. } => false
+        .Choosing => false
         .Confirming => false
     }
 }
@@ -190,11 +190,11 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         if options_h > 0.0 {
             let opts = current_scan_options(s)
             v.row("options", ui.Box { h: .Fixed(options_h), style: options_st, align: .Center, gap: 6.0 }) { mut v =>
-                draw_option_button(mut v, "opt_apparent", if opts.apparent { "Size: Apparent" } else { "Size: Allocated" }, "D", opts.apparent, Msg.ToggleApparent, t)
-                draw_option_button(mut v, "opt_hidden", if opts.include_hidden { "Hidden: shown" } else { "Hidden: hidden" }, "I", opts.include_hidden, Msg.ToggleHidden, t)
-                draw_option_button(mut v, "opt_hardlinks", if opts.dedup_hardlinks { "Links: deduped" } else { "Links: all" }, "H", opts.dedup_hardlinks, Msg.ToggleHardlinks, t)
-                draw_option_button(mut v, "opt_metric", if opts.metric is .Files { "Metric: Files" } else { "Metric: Bytes" }, "M", opts.metric is .Files, Msg.ToggleMetric, t)
-                draw_option_button(mut v, "opt_age", if s.age_mode { "Color: Age" } else { "Color: Kind" }, "A", s.age_mode, Msg.ToggleAge, t)
+                draw_option_button(mut v, "opt_apparent", if opts.apparent { "Size: Apparent" } else { "Size: Allocated" }, "D", opts.apparent, .ToggleApparent, t)
+                draw_option_button(mut v, "opt_hidden", if opts.include_hidden { "Hidden: shown" } else { "Hidden: hidden" }, "I", opts.include_hidden, .ToggleHidden, t)
+                draw_option_button(mut v, "opt_hardlinks", if opts.dedup_hardlinks { "Links: deduped" } else { "Links: all" }, "H", opts.dedup_hardlinks, .ToggleHardlinks, t)
+                draw_option_button(mut v, "opt_metric", if opts.metric is .Files { "Metric: Files" } else { "Metric: Bytes" }, "M", opts.metric is .Files, .ToggleMetric, t)
+                draw_option_button(mut v, "opt_age", if s.age_mode { "Color: Age" } else { "Color: Kind" }, "A", s.age_mode, .ToggleAge, t)
             }
         }
         if legend_h > 0.0 {
@@ -211,7 +211,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 let id = chain[i]
                 let label = s.tree.nodes[id].name.clone()
                 let key = "crumb_${i}"
-                v.button(key, label, Msg.Jump { node: id })
+                v.button(key, label, .Jump { node: id })
             }
         }
         if s.show_help {
@@ -392,7 +392,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                     let key = "t_${tile.node}"
                     let selected = s.selected is .Some(sel) && sel == tile.node
                     v.rect(key, ui.Box { w: .Fixed(1.0), h: .Fixed(1.0) })
-                    v.on_click(Msg.Click { node: tile.node })
+                    v.on_click(.Click { node: tile.node })
                     v.describe(if selected { ui.SELECTED } else { 0u8 }, label)
                 }
             }
@@ -408,33 +408,33 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 v.text("scanning", "Scanning…", title_st)
             }
         }
-        v.key(.Escape, ui.Mods {}, Msg.Escape)
-        v.key(.Backspace, ui.Mods {}, Msg.Up)
-        v.key(.Home, ui.Mods {}, Msg.Home)
-        v.key(.Left, ui.Mods {}, Msg.Arrow { dir: .Left })
-        v.key(.Right, ui.Mods {}, Msg.Arrow { dir: .Right })
-        v.key(.Up, ui.Mods {}, Msg.Arrow { dir: .Up })
-        v.key(.Down, ui.Mods {}, Msg.Arrow { dir: .Down })
-        v.key(.Space, ui.Mods {}, Msg.MarkSelected)
-        v.key(.Enter, ui.Mods {}, Msg.Activate)
-        v.key(.Char { ch: 63u32 }, ui.Mods {}, Msg.ToggleHelp)
-        v.key(.Char { ch: 63u32 }, ui.Mods { shift: true }, Msg.ToggleHelp)
-        v.key(.Char { ch: 99u32 }, ui.Mods {}, Msg.OpenReview)
-        v.key(.Char { ch: 114u32 }, ui.Mods {}, Msg.Rescan)
-        v.key(.Char { ch: 100u32 }, ui.Mods {}, Msg.ToggleApparent)
-        v.key(.Char { ch: 105u32 }, ui.Mods {}, Msg.ToggleHidden)
-        v.key(.Char { ch: 104u32 }, ui.Mods {}, Msg.ToggleHardlinks)
-        v.key(.Char { ch: 109u32 }, ui.Mods {}, Msg.ToggleMetric)
-        v.key(.Char { ch: 97u32 }, ui.Mods {}, Msg.ToggleAge)
-        v.key(.Char { ch: 118u32 }, ui.Mods {}, Msg.OpenLocation)
-        v.key(.Char { ch: 108u32 }, ui.Mods {}, Msg.OpenLocation)
-        v.key(.Char { ch: 111u32 }, ui.Mods { cmd: true }, Msg.OpenLocation)
-        v.key(.Char { ch: 111u32 }, ui.Mods { ctrl: true }, Msg.OpenLocation)
-        v.key(.Char { ch: 112u32 }, ui.Mods {}, Msg.SetMode { mode: .Permanent })
-        v.key(.Char { ch: 116u32 }, ui.Mods {}, Msg.SetMode { mode: .Trash })
-        v.key(.Char { ch: 113u32 }, ui.Mods {}, Msg.Quit)
-        v.key(.Char { ch: 113u32 }, ui.Mods { cmd: true }, Msg.Quit)
-        v.key(.Char { ch: 113u32 }, ui.Mods { ctrl: true }, Msg.Quit)
+        v.key(.Escape, ui.Mods {}, .Escape)
+        v.key(.Backspace, ui.Mods {}, .Up)
+        v.key(.Home, ui.Mods {}, .Home)
+        v.key(.Left, ui.Mods {}, .Arrow { dir: .Left })
+        v.key(.Right, ui.Mods {}, .Arrow { dir: .Right })
+        v.key(.Up, ui.Mods {}, .Arrow { dir: .Up })
+        v.key(.Down, ui.Mods {}, .Arrow { dir: .Down })
+        v.key(.Space, ui.Mods {}, .MarkSelected)
+        v.key(.Enter, ui.Mods {}, .Activate)
+        v.key(.Char { ch: 63u32 }, ui.Mods {}, .ToggleHelp)
+        v.key(.Char { ch: 63u32 }, ui.Mods { shift: true }, .ToggleHelp)
+        v.key(.Char { ch: 99u32 }, ui.Mods {}, .OpenReview)
+        v.key(.Char { ch: 114u32 }, ui.Mods {}, .Rescan)
+        v.key(.Char { ch: 100u32 }, ui.Mods {}, .ToggleApparent)
+        v.key(.Char { ch: 105u32 }, ui.Mods {}, .ToggleHidden)
+        v.key(.Char { ch: 104u32 }, ui.Mods {}, .ToggleHardlinks)
+        v.key(.Char { ch: 109u32 }, ui.Mods {}, .ToggleMetric)
+        v.key(.Char { ch: 97u32 }, ui.Mods {}, .ToggleAge)
+        v.key(.Char { ch: 118u32 }, ui.Mods {}, .OpenLocation)
+        v.key(.Char { ch: 108u32 }, ui.Mods {}, .OpenLocation)
+        v.key(.Char { ch: 111u32 }, ui.Mods { cmd: true }, .OpenLocation)
+        v.key(.Char { ch: 111u32 }, ui.Mods { ctrl: true }, .OpenLocation)
+        v.key(.Char { ch: 112u32 }, ui.Mods {}, .SetMode { mode: .Permanent })
+        v.key(.Char { ch: 116u32 }, ui.Mods {}, .SetMode { mode: .Trash })
+        v.key(.Char { ch: 113u32 }, ui.Mods {}, .Quit)
+        v.key(.Char { ch: 113u32 }, ui.Mods { cmd: true }, .Quit)
+        v.key(.Char { ch: 113u32 }, ui.Mods { ctrl: true }, .Quit)
     }
 }
 
@@ -451,7 +451,7 @@ priv fn draw_hotkey_badge(mut v: ui.View<Msg>, key: str, letter: str, active: bo
     })
     let letter_st = v.style(ui.Style {
         font: ui.Font.sized(9.5, ui.FACE_MONO)
-        text_trim: ui.TextTrim.Cap
+        text_trim: .Cap
         color: .Some(fg)
     })
     v.row(key, ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), style: st, align: .Center, justify: .Center }) { mut v =>
@@ -490,7 +490,7 @@ priv fn draw_option_button(
     })
     let label_st = v.style(ui.Style {
         font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
-        text_trim: ui.TextTrim.Cap
+        text_trim: .Cap
         color: .Some(fg)
         hover_color: .Some(hover_fg)
         pressed_color: .Some(theme.text)
@@ -618,7 +618,7 @@ priv fn draw_location_button(mut v: ui.View<Msg>, open: bool, theme: ui.Theme) {
         v.rect("div", ui.Box { w: .Fixed(1.0), h: .Fixed(11.0), style: div_st })
         draw_caret_icon(mut v, "caret", caret, open)
     }
-    v.on_click(Msg.OpenLocation)
+    v.on_click(.OpenLocation)
     v.describe(if open { ui.EXPANDED } else { 0u8 }, "")
 }
 
@@ -661,7 +661,7 @@ priv fn draw_location_panel(mut v: ui.View<Msg>, s: State, w: f32, h: f32, panel
                 pressed_color: .Some(t.text)
             })
             let key = "volume_${i}"
-            v.button_box(key, label, .Fill, .Fixed(26.0), row_st, Msg.PickVolume { index: i })
+            v.button_box(key, label, .Fill, .Fixed(26.0), row_st, .PickVolume { index: i })
         }
         v.row("location_actions", ui.Box { h: .Fixed(30.0), align: .Center, gap: 6.0 }) { mut v =>
             let field_id = v.scope_id().child("location_path")
@@ -676,10 +676,10 @@ priv fn draw_location_panel(mut v: ui.View<Msg>, s: State, w: f32, h: f32, panel
                 pressed_border: .Some(accent.with_alpha(0.65))
                 color: .Some(t.text)
             })
-            v.field("location_path", "Folder path", s.location_path, ui.FieldSpec { h: .Fixed(30.0), font: .Some(ui.Font.sized(12.0, ui.FACE_REGULAR)), style: field_st }, |move value| Msg.LocationPath { value })
+            v.field("location_path", "Folder path", s.location_path, ui.FieldSpec { h: .Fixed(30.0), font: .Some(ui.Font.sized(12.0, ui.FACE_REGULAR)), style: field_st }, |move value| .LocationPath { value })
             let open_st = v.style(ui.Style {
                 font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
-                text_trim: ui.TextTrim.Cap
+                text_trim: .Cap
                 pad: ui.Insets.xy(12.0, 0.0)
                 radius: 5.0
                 bg: .Some(ui.Color.over_srgb(t.surface, accent, 0.22))
@@ -695,7 +695,7 @@ priv fn draw_location_panel(mut v: ui.View<Msg>, s: State, w: f32, h: f32, panel
             })
             let cancel_st = v.style(ui.Style {
                 font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
-                text_trim: ui.TextTrim.Cap
+                text_trim: .Cap
                 pad: ui.Insets.xy(10.0, 0.0)
                 radius: 5.0
                 bg: .Some(ui.Color.clear())
@@ -705,8 +705,8 @@ priv fn draw_location_panel(mut v: ui.View<Msg>, s: State, w: f32, h: f32, panel
                 hover_color: .Some(t.text)
                 pressed_color: .Some(t.text)
             })
-            v.button_box("location_open", "Open", .Hug, .Fixed(30.0), open_st, Msg.SubmitLocation)
-            v.button_box("location_cancel", "Cancel", .Hug, .Fixed(30.0), cancel_st, Msg.CloseLocation)
+            v.button_box("location_open", "Open", .Hug, .Fixed(30.0), open_st, .SubmitLocation)
+            v.button_box("location_cancel", "Cancel", .Hug, .Fixed(30.0), cancel_st, .CloseLocation)
         }
         if !s.location_error.is_empty() {
             v.text("location_error", s.location_error, error_st)
@@ -756,17 +756,17 @@ priv fn draw_review_panel(mut v: ui.View<Msg>, s: State, w: f32, h: f32, panel_s
         v.text("legend", "Legend: marked (amber)  covered (dim)", muted_st)
         if s.review is .Confirming {
             v.text("confirm_warning", "Delete permanently? This cannot be undone.", title_st)
-            v.button("confirm_delete", "Confirm delete", Msg.ConfirmRemoval)
-            v.button("cancel_delete", "Cancel", Msg.CancelConfirm)
+            v.button("confirm_delete", "Confirm delete", .ConfirmRemoval)
+            v.button("cancel_delete", "Cancel", .CancelConfirm)
         } else {
             v.row("modes", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
-                v.button("mode_trash", "Trash", Msg.SetMode { mode: .Trash })
-                v.button("mode_permanent", "Permanent", Msg.SetMode { mode: .Permanent })
+                v.button("mode_trash", "Trash", .SetMode { mode: .Trash })
+                v.button("mode_permanent", "Permanent", .SetMode { mode: .Permanent })
             }
-            v.button("remove_marked", "Remove marked", Msg.CommitRemoval)
-            v.button("clear_marks", "Clear all", Msg.ClearMarks)
+            v.button("remove_marked", "Remove marked", .CommitRemoval)
+            v.button("clear_marks", "Clear all", .ClearMarks)
         }
-        v.button("close_review", "Close", Msg.CloseReview)
+        v.button("close_review", "Close", .CloseReview)
         if s.last_removed > 0u64 {
             v.text("last_removed", "Removed ${s.last_removed} path(s)", muted_st)
         }
@@ -795,7 +795,7 @@ pub fn input_reply(tiles: [Tile], move e: ui.InputEvent, current_hover: Option<u
                 .Send(.Click { node })
             }
         }
-        .Up { .. } => .Take
+        .Up => .Take
         _ => .Pass
     }
 }
@@ -1134,12 +1134,16 @@ priv fn perform_removal(mut s: State, mode: RemovalMode) needs { std.sys.Fs, std
     let home = current_home()
     let mounts = current_mounts()
     let plan = plan_removal_checked(s.marks, s.path, home, mounts)
+    let blocked = plan.blocked.len()
+    let blocked_reason = if blocked > 0u64 { refusal_text(plan.blocked[0u64].reason) } else { "" }
     refresh_measured_space(mut s)
     let trash_dir = if mode is .Trash { trash_root() ?? "" } else { "" }
     let outcome = remove_targets(plan, mode, trash_dir)
     s.last_removed = outcome.removed
     if outcome.failed > 0u64 {
         s.notice = "removed ${outcome.removed}, failed ${outcome.failed}: ${outcome.error}"
+    } else if blocked > 0u64 {
+        s.notice = "removed ${outcome.removed} path(s), blocked ${blocked}: ${blocked_reason}"
     } else {
         s.notice = "removed ${outcome.removed} path(s)"
     }
@@ -1203,7 +1207,7 @@ priv fn step_review(mut s: State, move msg: Msg) -> bool needs { std.sys.Fs, std
                 s.review = .Choosing { mode: .Permanent }
                 true
             }
-            .Choosing { .. } => {
+            .Choosing => {
                 s.review = .Closed
                 true
             }
@@ -1391,7 +1395,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
             if s.review.is_closed() {
                 s.scanning = true
                 s.notice = ""
-                cmds.after(std.time.millis(32i64), Msg.RunScan)
+                cmds.after(std.time.millis(32i64), .RunScan)
             }
         }
         .RunScan => {}

@@ -107,5 +107,5 @@ pub fn mark_projection(marks: [Mark]) -> (u64, u64) {
 }
 
 pub fn projected_free(free: u64, reclaim: u64) -> u64 {
-    std.u64.saturating_sub(free, reclaim)
+    std.u64.saturating_add(free, reclaim)
 }

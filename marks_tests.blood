@@ -79,8 +79,8 @@ test "review totals and free-space projection" {
     assert bytes == 250u64 && files == 2u64 && count == 2u64
     let (reclaim, foreign) = mark_projection(marks)
     assert reclaim == 50u64 && foreign == 200u64
-    assert projected_free(1000u64, reclaim) == 950u64
-    assert projected_free(10u64, reclaim) == 0u64
+    assert projected_free(1000u64, reclaim) == 1050u64
+    assert projected_free(std.u64.MAX, reclaim) == std.u64.MAX
     clear_marks(mut marks)
     assert marks.is_empty()
 }

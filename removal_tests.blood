@@ -1,12 +1,5 @@
 namespace diskvein
 
-priv fn guard_marks() -> Vec<Mark> {
-    let marks: Vec<Mark> = []
-    marks.push(Mark { path: "/scan/ok.bin", bytes: 10, files: 1, is_dir: false, on_volume: true })
-    marks.push(Mark { path: "/scan/dir", bytes: 20, files: 1, is_dir: true, on_volume: true })
-    marks
-}
-
 test "guard refuses root, home, home ancestors, mounts, symlinks, outside root" {
     let home: Option<str> = .Some("/home/user")
     let mounts: [str; 2] = ["/", "/mnt/data"]

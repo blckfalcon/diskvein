@@ -30,7 +30,7 @@ test "draw rebuilds tiles when the window is resized" {
     let _ = w.step_with(s, mut sh, text, draw)
     w.input_with(
         mut s,
-        ui.Input.Resize { width: 800.0, height: 600.0 },
+        .Resize { width: 800.0, height: 600.0 },
         draw,
         |mut st: State, move msg: Msg, move cmds: ui.Cmds<Msg>| {
             on(mut st, move msg, mut cmds)
@@ -69,15 +69,6 @@ priv fn scene_on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
     cmds
 }
 
-priv fn opened(s: State, mut w: ui.Scene<Msg>, mut sh: ui.FakeShell, text: ui.OutlineText) {
-    let _ = w.step_with(s, mut sh, text, draw)
-}
-
-priv fn local_to_window(w: ui.Scene<Msg>, lx: f32, ly: f32) -> (f32, f32) {
-    let stack = w.rect_of(ui.key("root").child("main").child("mosaic")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
-    (stack.x + lx, stack.y + ly)
-}
-
 priv fn tile_center(w: ui.Scene<Msg>, s: State, node: u64) -> (f32, f32) {
     let stack = w.rect_of(ui.key("root").child("main").child("mosaic")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
     let local = layout(s.tree, view_root_of(s), Rect { x: 0.0, y: 0.0, w: stack.w, h: stack.h }, LayoutOptions {})
@@ -90,9 +81,9 @@ priv fn tile_center(w: ui.Scene<Msg>, s: State, node: u64) -> (f32, f32) {
 }
 
 priv fn click_at(mut s: State, mut w: ui.Scene<Msg>, x: f32, y: f32, mut sh: ui.FakeShell, text: ui.OutlineText) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, SpaceStatvfs, std.sys.Clock } {
-    w.input_with(mut s, ui.Input.Move { x, y }, draw, scene_on)
-    w.input_with(mut s, ui.Input.Down { x, y }, draw, scene_on)
-    w.input_with(mut s, ui.Input.Up { x, y }, draw, scene_on)
+    w.input_with(mut s, .Move { x, y }, draw, scene_on)
+    w.input_with(mut s, .Down { x, y }, draw, scene_on)
+    w.input_with(mut s, .Up { x, y }, draw, scene_on)
     let _ = w.step_with(s, mut sh, text, draw)
 }
 
@@ -106,19 +97,19 @@ test "hover hits the deepest tile and leaves clear it" {
     let _ = w.step_with(s, mut sh, text, draw)
 
     let (x, y) = tile_center(w, s, 2)
-    w.input_with(mut s, ui.Input.Move { x, y }, draw, scene_on)
+    w.input_with(mut s, .Move { x, y }, draw, scene_on)
     assert s.hover is .Some(2)
 
     let stack = w.rect_of(ui.key("root").child("main").child("mosaic")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
-    w.input_with(mut s, ui.Input.Move { x: stack.x + 1.0, y: stack.y + 1.0 }, draw, scene_on)
+    w.input_with(mut s, .Move { x: stack.x + 1.0, y: stack.y + 1.0 }, draw, scene_on)
     assert s.hover is .None
 
     let (x2, y2) = tile_center(w, s, 4)
-    w.input_with(mut s, ui.Input.Move { x: x2, y: y2 }, draw, scene_on)
+    w.input_with(mut s, .Move { x: x2, y: y2 }, draw, scene_on)
     assert s.hover is .Some(4)
-    w.input_with(mut s, ui.Input.Move { x: 2.0, y: 2.0 }, draw, scene_on)
+    w.input_with(mut s, .Move { x: 2.0, y: 2.0 }, draw, scene_on)
     let _ = w.step_with(s, mut sh, text, draw)
-    w.input_with(mut s, ui.Input.Cancel, draw, scene_on)
+    w.input_with(mut s, .Cancel, draw, scene_on)
     assert s.hover is .None
     }
 }
@@ -249,7 +240,7 @@ test "selection is unique, survives hover, and drawing highlights" {
     click_at(mut s, mut w, x, y, mut sh, text)
     assert s.selected is .Some(4)
     let (hx, hy) = tile_center(w, s, 2)
-    w.input_with(mut s, ui.Input.Move { x: hx, y: hy }, draw, scene_on)
+    w.input_with(mut s, .Move { x: hx, y: hy }, draw, scene_on)
     assert s.hover is .Some(2)
     assert s.selected is .Some(4)
     assert s.selected is .Some(_)
@@ -287,9 +278,9 @@ test "click directory zooms, click file selects, back and escape go up" {
     assert zoomed.len() == 2u64
     for tile in zoomed { assert tile.depth == 0 && (tile.node == 2 || tile.node == 3) }
 
-    w.input_with(mut s, ui.Input.Key { key: .Escape }, draw, scene_on)
+    w.input_with(mut s, .Key { key: .Escape }, draw, scene_on)
     assert s.view_root == 0u64 && s.selected is .Some(0)
-    w.input_with(mut s, ui.Input.Key { key: .Backspace }, draw, scene_on)
+    w.input_with(mut s, .Key { key: .Backspace }, draw, scene_on)
     assert s.view_root == 0u64
     }
 }
@@ -302,7 +293,7 @@ test "breadcrumbs follow view_root, jump works, arrows select" {
     let sh = ui.FakeShell {}
     let text = ui.OutlineText {}
     let _ = w.step_with(s, mut sh, text, draw)
-    ui.dispatch_with(mut w, mut s, Msg.Jump { node: 1 }, draw, scene_on)
+    ui.dispatch_with(mut w, mut s, .Jump { node: 1 }, draw, scene_on)
     let _ = w.step_with(s, mut sh, text, draw)
     assert s.view_root == 1u64
     assert node_ancestors(s.tree, s.view_root).len() == 2u64
@@ -319,22 +310,22 @@ test "breadcrumbs follow view_root, jump works, arrows select" {
     if r.w > 0.0 && r.h > 0.0 {
         let x = r.x + r.w * 0.5
         let y = r.y + r.h * 0.5
-        w.input_with(mut s, ui.Input.Move { x, y }, draw, scene_on)
-        w.input_with(mut s, ui.Input.Down { x, y }, draw, scene_on)
-        w.input_with(mut s, ui.Input.Up { x, y }, draw, scene_on)
+        w.input_with(mut s, .Move { x, y }, draw, scene_on)
+        w.input_with(mut s, .Down { x, y }, draw, scene_on)
+        w.input_with(mut s, .Up { x, y }, draw, scene_on)
     } else {
-        ui.dispatch_with(mut w, mut s, Msg.Jump { node: 0 }, draw, scene_on)
+        ui.dispatch_with(mut w, mut s, .Jump { node: 0 }, draw, scene_on)
     }
     assert s.view_root == 0u64
 
-    ui.dispatch_with(mut w, mut s, Msg.Jump { node: 1 }, draw, scene_on)
-    w.input_with(mut s, ui.Input.Key { key: .Home }, draw, scene_on)
+    ui.dispatch_with(mut w, mut s, .Jump { node: 1 }, draw, scene_on)
+    w.input_with(mut s, .Key { key: .Home }, draw, scene_on)
     assert s.view_root == 0u64 && s.selected is .Some(0)
 
-    w.input_with(mut s, ui.Input.Key { key: .Right }, draw, scene_on)
+    w.input_with(mut s, .Key { key: .Right }, draw, scene_on)
     let first = s.selected ?? NO_NODE
     assert first == 1u64
-    w.input_with(mut s, ui.Input.Key { key: .Right }, draw, scene_on)
+    w.input_with(mut s, .Key { key: .Right }, draw, scene_on)
     assert s.selected is .Some(2)
     let _ = w.step_with(s, mut sh, text, draw)
     }
@@ -357,12 +348,12 @@ test "details text carries name, path, size, files, and root percentage" {
     w.prefer(.Instant)
     let sh = ui.FakeShell {}
     let _ = w.step_with(st, mut sh, ui.OutlineText {}, draw)
-    ui.dispatch_with(mut w, mut st, Msg.Hover { node: 2 }, draw, scene_on)
+    ui.dispatch_with(mut w, mut st, .Hover { node: 2 }, draw, scene_on)
     assert st.hover is .Some(2)
     let _ = w.step_with(st, mut sh, ui.OutlineText {}, draw)
     let details_id = ui.key("root").child("footer").child("details")
     assert w.a11y.speak(details_id).contains("deep.txt")
-    ui.dispatch_with(mut w, mut st, Msg.Jump { node: 1 }, draw, scene_on)
+    ui.dispatch_with(mut w, mut st, .Jump { node: 1 }, draw, scene_on)
     assert st.hover is .None && st.view_root == 1u64
     assert details_text(st.tree, st.view_root).contains("sub")
     }
@@ -375,12 +366,12 @@ test "help and quit shortcuts" {
     w.prefer(.Instant)
     let sh = ui.FakeShell {}
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
-    w.input_with(mut s, ui.Input.Key { key: .Char { ch: 63u32 } }, draw, scene_on)
+    w.input_with(mut s, .Key { key: .Char { ch: 63u32 } }, draw, scene_on)
     assert s.show_help
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
-    w.input_with(mut s, ui.Input.Key { key: .Escape }, draw, scene_on)
+    w.input_with(mut s, .Key { key: .Escape }, draw, scene_on)
     assert !s.show_help
-    w.input_with(mut s, ui.Input.Key { key: .Char { ch: 113u32 } }, draw, scene_on)
+    w.input_with(mut s, .Key { key: .Char { ch: 113u32 } }, draw, scene_on)
     assert w.quit
     }
 }
@@ -397,22 +388,22 @@ test "Space marks selected, ctrl-click marks tile, marks survive zoom and cover 
         let (x, y) = tile_center(w, s, 2)
         click_at(mut s, mut w, x, y, mut sh, text)
         assert s.selected is .Some(2)
-        w.input_with(mut s, ui.Input.Key { key: .Space }, draw, scene_on)
+        w.input_with(mut s, .Key { key: .Space }, draw, scene_on)
         assert s.marks.len() == 1u64 && s.marks[0u64].path == "/sample/sub/deep.txt"
 
-        ui.dispatch_with(mut w, mut s, Msg.Jump { node: 1 }, draw, scene_on)
+        ui.dispatch_with(mut w, mut s, .Jump { node: 1 }, draw, scene_on)
         assert s.marks.len() == 1u64 && s.marks[0u64].path == "/sample/sub/deep.txt"
 
-        ui.dispatch_with(mut w, mut s, Msg.Mark { node: 1 }, draw, scene_on)
+        ui.dispatch_with(mut w, mut s, .Mark { node: 1 }, draw, scene_on)
         assert s.marks.len() == 1u64 && s.marks[0u64].path == "/sample/sub"
         assert is_covered(s.marks, "/sample/sub/small.txt")
         assert !is_covered(s.marks, "/sample/top.txt")
 
-        ui.dispatch_with(mut w, mut s, Msg.Mark { node: 2 }, draw, scene_on)
+        ui.dispatch_with(mut w, mut s, .Mark { node: 2 }, draw, scene_on)
         assert s.marks.len() == 1u64 && s.marks[0u64].path == "/sample/sub"
 
-        ui.dispatch_with(mut w, mut s, Msg.Jump { node: 1 }, draw, scene_on)
-        w.input_with(mut s, ui.Input.Key { key: .Space }, draw, scene_on)
+        ui.dispatch_with(mut w, mut s, .Jump { node: 1 }, draw, scene_on)
+        w.input_with(mut s, .Key { key: .Space }, draw, scene_on)
         assert s.marks.is_empty()
 
         let stack = w.rect_of(ui.key("root").child("main").child("mosaic")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
@@ -439,7 +430,7 @@ test "Space marks selected, ctrl-click marks tile, marks survive zoom and cover 
         let _ = ev
         assert hit_node(local, mx, my) == target.node
         let reply = input_reply(local, mod_ev, .None)
-        assert reply is .Send(.Mark { .. })
+        assert reply is .Send(.Mark)
     }
 }
 
@@ -454,27 +445,27 @@ test "review panel lists marks, totals, free projection, and clear-all" {
         s.marks.push(Mark { path: "/sample/top.txt", bytes: 30, files: 1, is_dir: false, on_volume: false })
         s.free_bytes = .Some(1000u64)
         let _ = w.step_with(s, mut sh, text, draw)
-        w.input_with(mut s, ui.Input.Key { key: .Char { ch: 99u32 } }, draw, scene_on)
+        w.input_with(mut s, .Key { key: .Char { ch: 99u32 } }, draw, scene_on)
         assert !s.review.is_closed()
         let _ = w.step_with(s, mut sh, text, draw)
         let panel = ui.key("root").child("main").child("review_panel")
         let totals = w.a11y.speak(panel.child("review_totals"))
         assert totals.contains("2 marked") && totals.contains(human_bytes(130))
         let proj = w.a11y.speak(panel.child("free_proj"))
-        assert proj.contains("Projected free: ${human_bytes(900)}")
+        assert proj.contains("Projected free: ${human_bytes(1100)}")
         let legend = w.a11y.speak(panel.child("legend"))
         assert legend.contains("marked") && legend.contains("covered")
         assert s.review is .Choosing { mode: .Trash }
-        ui.dispatch_with(mut w, mut s, Msg.SetMode { mode: .Permanent }, draw, scene_on)
+        ui.dispatch_with(mut w, mut s, .SetMode { mode: .Permanent }, draw, scene_on)
         assert s.review is .Choosing { mode: .Permanent }
-        ui.dispatch_with(mut w, mut s, Msg.CommitRemoval, draw, scene_on)
+        ui.dispatch_with(mut w, mut s, .CommitRemoval, draw, scene_on)
         assert s.review is .Confirming
-        ui.dispatch_with(mut w, mut s, Msg.Escape, draw, scene_on)
+        ui.dispatch_with(mut w, mut s, .Escape, draw, scene_on)
         assert s.review is .Choosing { mode: .Permanent }
-        ui.dispatch_with(mut w, mut s, Msg.CloseReview, draw, scene_on)
+        ui.dispatch_with(mut w, mut s, .CloseReview, draw, scene_on)
         assert s.review.is_closed()
-        ui.dispatch_with(mut w, mut s, Msg.OpenReview, draw, scene_on)
-        ui.dispatch_with(mut w, mut s, Msg.ClearMarks, draw, scene_on)
+        ui.dispatch_with(mut w, mut s, .OpenReview, draw, scene_on)
+        ui.dispatch_with(mut w, mut s, .ClearMarks, draw, scene_on)
         assert s.marks.is_empty()
         let _ = w.step_with(s, mut sh, text, draw)
         assert w.a11y.speak(panel.child("review_totals")).contains("0 marked")
@@ -507,7 +498,7 @@ test "space meter shows breakdown and excludes foreign marks from projections" {
         assert shown.contains("${human_bytes(600)} used")
         assert shown.contains("${human_bytes(350)} free")
 
-        w.input_with(mut s, ui.Input.Key { key: .Char { ch: 99u32 } }, draw, scene_on)
+        w.input_with(mut s, .Key { key: .Char { ch: 99u32 } }, draw, scene_on)
         assert !s.review.is_closed()
         let _ = w.step_with(s, mut sh, text, draw)
         let panel = ui.key("root").child("main").child("review_panel")
@@ -543,26 +534,26 @@ test "location picker draws Home first and accepts a folder path" {
         let text = ui.OutlineText {}
         let _ = w.step_with(s, mut sh, text, draw)
 
-        w.input_with(mut s, ui.Input.Key { key: .Char { ch: 118u32 } }, draw, scene_on)
+        w.input_with(mut s, .Key { key: .Char { ch: 118u32 } }, draw, scene_on)
         assert s.location_open
         let _ = w.step_with(s, mut sh, text, draw)
         let panel = ui.key("root").child("main").child("location_panel")
         assert w.a11y.speak(panel.child("location_title")).contains("Open location")
         assert w.rect_of(panel) is .Some(_)
 
-        ui.dispatch_with(mut w, mut s, Msg.LocationPath { value: "relative/path" }, draw, scene_on)
-        ui.dispatch_with(mut w, mut s, Msg.SubmitLocation, draw, scene_on)
+        ui.dispatch_with(mut w, mut s, .LocationPath { value: "relative/path" }, draw, scene_on)
+        ui.dispatch_with(mut w, mut s, .SubmitLocation, draw, scene_on)
         assert s.location_open
         assert !s.location_error.is_empty()
         assert s.path == root_a && s.marks.len() == 1u64
 
         let field = panel.child("location_actions").child("location_path")
-        ui.dispatch_with(mut w, mut s, Msg.LocationPath { value: "" }, draw, scene_on)
-        w.input_with(mut s, ui.Input.Focus { id: field }, draw, scene_on)
+        ui.dispatch_with(mut w, mut s, .LocationPath { value: "" }, draw, scene_on)
+        w.input_with(mut s, .Focus { id: field }, draw, scene_on)
         let _ = w.step_with(s, mut sh, text, draw)
-        w.input_with(mut s, ui.Input.Commit { text: root_b.clone(), composed: false }, draw, scene_on)
+        w.input_with(mut s, .Commit { text: root_b.clone(), composed: false }, draw, scene_on)
         assert s.location_path == root_b
-        ui.dispatch_with(mut w, mut s, Msg.SubmitLocation, draw, scene_on)
+        ui.dispatch_with(mut w, mut s, .SubmitLocation, draw, scene_on)
 
         let want = std.path.resolve(root_b) ?? root_b.clone()
         assert !s.location_open
@@ -594,10 +585,10 @@ test "option buttons stay clickable and labelled with a hotkey hint" {
         let btn = w.rect_of(metric) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
         let x = btn.x + btn.w * 0.5
         let y = btn.y + btn.h * 0.5
-        w.input_with(mut s, ui.Input.Move { x, y }, draw, scene_on)
+        w.input_with(mut s, .Move { x, y }, draw, scene_on)
         let _ = w.step_with(s, mut sh, text, draw)
-        w.input_with(mut s, ui.Input.Down { x, y }, draw, scene_on)
-        w.input_with(mut s, ui.Input.Up { x, y }, draw, scene_on)
+        w.input_with(mut s, .Down { x, y }, draw, scene_on)
+        w.input_with(mut s, .Up { x, y }, draw, scene_on)
         assert s.options.metric is .Files
     }
 }
@@ -613,15 +604,15 @@ test "location button toggles the picker with pointer clicks" {
         let btn = w.rect_of(ui.key("root").child("crumbs").child("open_location")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
         let x = btn.x + btn.w * 0.5
         let y = btn.y + btn.h * 0.5
-        w.input_with(mut s, ui.Input.Move { x, y }, draw, scene_on)
+        w.input_with(mut s, .Move { x, y }, draw, scene_on)
         let _ = w.step_with(s, mut sh, text, draw)
-        w.input_with(mut s, ui.Input.Down { x, y }, draw, scene_on)
-        w.input_with(mut s, ui.Input.Up { x, y }, draw, scene_on)
+        w.input_with(mut s, .Down { x, y }, draw, scene_on)
+        w.input_with(mut s, .Up { x, y }, draw, scene_on)
         assert s.location_open
         let _ = w.step_with(s, mut sh, text, draw)
-        w.input_with(mut s, ui.Input.Move { x, y }, draw, scene_on)
-        w.input_with(mut s, ui.Input.Down { x, y }, draw, scene_on)
-        w.input_with(mut s, ui.Input.Up { x, y }, draw, scene_on)
+        w.input_with(mut s, .Move { x, y }, draw, scene_on)
+        w.input_with(mut s, .Down { x, y }, draw, scene_on)
+        w.input_with(mut s, .Up { x, y }, draw, scene_on)
         assert !s.location_open
     }
 }
@@ -648,7 +639,7 @@ test "Enter on the location picker opens the highlighted default Home row" {
         let panel = ui.key("root").child("main").child("location_panel")
         let home = w.a11y.speak(panel.child("volume_0"))
         assert home.contains("Home") && home.contains("home")
-        ui.dispatch_with(mut w, mut s, Msg.Activate, draw, scene_on)
+        ui.dispatch_with(mut w, mut s, .Activate, draw, scene_on)
         let want = std.path.resolve(root_b) ?? root_b.clone()
         assert s.path == want
         assert !s.location_open
@@ -718,18 +709,18 @@ test "option toggles reproject without rescanning and preserve view, marks, and 
         let _ = w.step_with(s, mut sh, text, draw)
         assert visible_nodes(s.tree, s.tree.root)[0] == big_id
 
-        w.input_with(mut s, ui.Input.Key { key: .Char { ch: 100u32 } }, draw, scene_on)
+        w.input_with(mut s, .Key { key: .Char { ch: 100u32 } }, draw, scene_on)
         assert !s.options.apparent
         assert s.tree.total_bytes != 68u64
         let view_path = node_path(s.tree, s.view_root) ?? ""
         assert view_path == many
         assert (s.selected ?? NO_NODE) == selected_id
         assert resolve_path(s.tree, added_path) is .None
-        w.input_with(mut s, ui.Input.Key { key: .Char { ch: 100u32 } }, draw, scene_on)
+        w.input_with(mut s, .Key { key: .Char { ch: 100u32 } }, draw, scene_on)
         assert s.options.apparent
         assert s.tree.total_bytes == 68u64
 
-        ui.dispatch_with(mut w, mut s, Msg.ToggleHidden, draw, scene_on)
+        ui.dispatch_with(mut w, mut s, .ToggleHidden, draw, scene_on)
         assert !s.options.include_hidden
         assert s.tree.total_bytes == 58u64 && s.tree.total_files == 8u64
         assert !node_visible(s.tree, hidden_id)
@@ -739,12 +730,12 @@ test "option toggles reproject without rescanning and preserve view, marks, and 
         assert view_path == many
         assert (s.selected ?? NO_NODE) == selected_id
         assert resolve_path(s.tree, added_path) is .None
-        ui.dispatch_with(mut w, mut s, Msg.ToggleHidden, draw, scene_on)
+        ui.dispatch_with(mut w, mut s, .ToggleHidden, draw, scene_on)
         assert s.options.include_hidden
         assert s.tree.total_bytes == 68u64 && s.tree.total_files == 9u64
         assert s.marks.len() == 1u64
 
-        ui.dispatch_with(mut w, mut s, Msg.ToggleMetric, draw, scene_on)
+        ui.dispatch_with(mut w, mut s, .ToggleMetric, draw, scene_on)
         assert s.options.metric is .Files
         assert s.tree.total_bytes == 68u64 && s.tree.total_files == 9u64
         assert visible_nodes(s.tree, s.tree.root)[0] == many_id
@@ -753,25 +744,25 @@ test "option toggles reproject without rescanning and preserve view, marks, and 
         let view_path = node_path(s.tree, s.view_root) ?? ""
         assert view_path == many
         assert (s.selected ?? NO_NODE) == selected_id
-        ui.dispatch_with(mut w, mut s, Msg.ToggleMetric, draw, scene_on)
+        ui.dispatch_with(mut w, mut s, .ToggleMetric, draw, scene_on)
         assert s.options.metric is .Bytes
         assert visible_nodes(s.tree, s.tree.root)[0] == big_id
 
-        ui.dispatch_with(mut w, mut s, Msg.ToggleHardlinks, draw, scene_on)
+        ui.dispatch_with(mut w, mut s, .ToggleHardlinks, draw, scene_on)
         assert !s.options.dedup_hardlinks
         assert s.tree.total_bytes == 71u64 && s.tree.total_files == 9u64
-        ui.dispatch_with(mut w, mut s, Msg.ToggleHardlinks, draw, scene_on)
+        ui.dispatch_with(mut w, mut s, .ToggleHardlinks, draw, scene_on)
         assert s.options.dedup_hardlinks
         assert s.tree.total_bytes == 68u64 && s.tree.total_files == 9u64
         assert resolve_path(s.tree, added_path) is .None
 
-        ui.dispatch_with(mut w, mut s, Msg.Rescan, draw, scene_on)
+        ui.dispatch_with(mut w, mut s, .Rescan, draw, scene_on)
         assert s.scanning
         assert resolve_path(s.tree, added_path) is .None
         let _ = w.step_with(s, mut sh, text, draw)
         let scanning_label = w.a11y.speak(ui.key("root").child("footer").child("scanning"))
         assert scanning_label.contains("Scanning")
-        ui.dispatch_with(mut w, mut s, Msg.RunScan, draw, scene_on)
+        ui.dispatch_with(mut w, mut s, .RunScan, draw, scene_on)
         assert !s.scanning
         assert resolve_path(s.tree, added_path) is .Some(_)
         assert s.tree.total_bytes == 72u64 && s.tree.total_files == 10u64
@@ -808,18 +799,18 @@ test "permanent removal needs confirmation, removes only marks, and re-measures 
         let text = ui.OutlineText {}
         let _ = w.step_with(s, mut sh, text, draw)
 
-        ui.dispatch_with(mut w, mut s, Msg.CommitRemoval, draw, scene_on)
+        ui.dispatch_with(mut w, mut s, .CommitRemoval, draw, scene_on)
         assert s.review is .Confirming
         assert (std.sys.Fs.exists(doomed) ?? false)
         let _ = w.step_with(s, mut sh, text, draw)
         let warning = ui.key("root").child("main").child("review_panel").child("confirm_warning")
         assert w.a11y.speak(warning).contains("Delete permanently")
 
-        ui.dispatch_with(mut w, mut s, Msg.CancelConfirm, draw, scene_on)
+        ui.dispatch_with(mut w, mut s, .CancelConfirm, draw, scene_on)
         assert s.review is .Choosing { mode: .Permanent } && s.marks.len() == 1u64
 
-        ui.dispatch_with(mut w, mut s, Msg.CommitRemoval, draw, scene_on)
-        ui.dispatch_with(mut w, mut s, Msg.ConfirmRemoval, draw, scene_on)
+        ui.dispatch_with(mut w, mut s, .CommitRemoval, draw, scene_on)
+        ui.dispatch_with(mut w, mut s, .ConfirmRemoval, draw, scene_on)
         assert s.review.is_closed()
         assert !(std.sys.Fs.exists(doomed) ?? true)
         assert (std.sys.Fs.exists(keep) ?? false)
@@ -828,6 +819,24 @@ test "permanent removal needs confirmation, removes only marks, and re-measures 
         assert resolve_path(s.tree, keep) is .Some(_)
         assert s.marks.is_empty()
         assert s.last_removed == 1u64
+    }
+}
+
+test "blocked marks are reported instead of silently skipped" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
+        let s = sample_state()
+        let w = ui.Scene.open<Msg>(128, 800.0, 600.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(s, mut sh, text, draw)
+        s.marks.push(Mark { path: "/sample", bytes: 150, files: 2, is_dir: true, on_volume: true })
+        s.review = .Choosing { mode: .Trash }
+        ui.dispatch_with(mut w, mut s, .CommitRemoval, draw, scene_on)
+        assert s.notice.contains("blocked 1")
+        assert s.notice.contains("scanned root")
+        assert s.marks.len() == 1u64
+        assert s.last_removed == 0u64
     }
 }
 
@@ -884,16 +893,16 @@ test "age mode keeps byte ranking and fades with modification time" {
         let st = s
         let sh = ui.FakeShell {}
         let _ = w.step_with(st, mut sh, ui.OutlineText {}, draw)
-        ui.dispatch_with(mut w, mut st, Msg.ToggleMetric, draw, scene_on)
+        ui.dispatch_with(mut w, mut st, .ToggleMetric, draw, scene_on)
         assert st.options.metric is .Files
-        ui.dispatch_with(mut w, mut st, Msg.ToggleAge, draw, scene_on)
+        ui.dispatch_with(mut w, mut st, .ToggleAge, draw, scene_on)
         assert st.age_mode
         assert st.options.metric is .Bytes
         let _ = w.step_with(st, mut sh, ui.OutlineText {}, draw)
         assert w.slab.v.decl.paints.len() == 4u64
-        ui.dispatch_with(mut w, mut st, Msg.ToggleAge, draw, scene_on)
+        ui.dispatch_with(mut w, mut st, .ToggleAge, draw, scene_on)
         assert !st.age_mode
-        ui.dispatch_with(mut w, mut st, Msg.ToggleMetric, draw, scene_on)
+        ui.dispatch_with(mut w, mut st, .ToggleMetric, draw, scene_on)
         assert st.options.metric is .Files
     }
 }

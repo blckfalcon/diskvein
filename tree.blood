@@ -182,7 +182,7 @@ priv fn scan_fs(path: str, root_dev: u64, root_modified: i64, options: ScanOptio
         measured: true
         modified: root_modified
     })
-    let totals = scan_fs_dir(mut ctx, 0u64, path, root_dev, options)
+    let _ = scan_fs_dir(mut ctx, 0u64, path, root_dev, options)
     let nodes = ctx.nodes
     let unreadable = ctx.unreadable
     let tree = Tree {
@@ -200,7 +200,6 @@ priv fn scan_fs(path: str, root_dev: u64, root_modified: i64, options: ScanOptio
         measured: true
     }
     reproject_tree(mut tree, options)
-    let _ = totals
     tree
 }
 
@@ -515,20 +514,26 @@ priv fn project_node(
     if !options.include_hidden && hidden_here && node_id != tree.root {
         tree.nodes[node_id].bytes = 0
         tree.nodes[node_id].files = 0
-        let kids = tree.nodes[node_id].children.clone()
-        for child in kids {
+        let count = tree.nodes[node_id].children.len()
+        let i = 0u64
+        while i < count {
+            let child = tree.nodes[node_id].children[i]
             let _ = project_node(mut tree, mut seen, child, true, options)
+            i += 1u64
         }
         return (0u64, 0u64)
     }
     if tree.nodes[node_id].kind == .Dir {
         let total_bytes: u64 = 0
         let total_files: u64 = 0
-        let kids = tree.nodes[node_id].children.clone()
-        for child in kids {
+        let count = tree.nodes[node_id].children.len()
+        let i = 0u64
+        while i < count {
+            let child = tree.nodes[node_id].children[i]
             let sub = project_node(mut tree, mut seen, child, hidden_here, options)
             total_bytes += sub.0
             total_files += sub.1
+            i += 1u64
         }
         tree.nodes[node_id].bytes = total_bytes
         tree.nodes[node_id].files = total_files
