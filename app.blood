@@ -190,18 +190,18 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         if options_h > 0.0 {
             let opts = current_scan_options(s)
             v.row("options", ui.Box { h: .Fixed(options_h), style: options_st, align: .Center, gap: 6.0 }) { mut v =>
-                draw_option_button(mut v, "opt_apparent", if opts.apparent { "Size: Apparent" } else { "Size: Allocated" }, opts.apparent, Msg.ToggleApparent, t)
-                draw_option_button(mut v, "opt_hidden", if opts.include_hidden { "Hidden: shown" } else { "Hidden: hidden" }, opts.include_hidden, Msg.ToggleHidden, t)
-                draw_option_button(mut v, "opt_hardlinks", if opts.dedup_hardlinks { "Links: deduped" } else { "Links: all" }, opts.dedup_hardlinks, Msg.ToggleHardlinks, t)
-                draw_option_button(mut v, "opt_metric", if opts.metric is .Files { "Metric: Files" } else { "Metric: Bytes" }, opts.metric is .Files, Msg.ToggleMetric, t)
-                draw_option_button(mut v, "opt_age", if s.age_mode { "Color: Age" } else { "Color: Kind" }, s.age_mode, Msg.ToggleAge, t)
+                draw_option_button(mut v, "opt_apparent", if opts.apparent { "Size: Apparent" } else { "Size: Allocated" }, "D", opts.apparent, Msg.ToggleApparent, t)
+                draw_option_button(mut v, "opt_hidden", if opts.include_hidden { "Hidden: shown" } else { "Hidden: hidden" }, "I", opts.include_hidden, Msg.ToggleHidden, t)
+                draw_option_button(mut v, "opt_hardlinks", if opts.dedup_hardlinks { "Links: deduped" } else { "Links: all" }, "H", opts.dedup_hardlinks, Msg.ToggleHardlinks, t)
+                draw_option_button(mut v, "opt_metric", if opts.metric is .Files { "Metric: Files" } else { "Metric: Bytes" }, "M", opts.metric is .Files, Msg.ToggleMetric, t)
+                draw_option_button(mut v, "opt_age", if s.age_mode { "Color: Age" } else { "Color: Kind" }, "A", s.age_mode, Msg.ToggleAge, t)
             }
         }
         if legend_h > 0.0 {
             draw_legend(mut v, s, t, legend_h, legend_st)
         }
         v.row("crumbs", ui.Box { h: .Fixed(crumb_h), style: crumb_st, align: .Center, gap: 4.0 }) { mut v =>
-            draw_location_button(mut v, s.location_open)
+            draw_location_button(mut v, s.location_open, t)
             v.text("location_sep", "›", muted_st)
             let chain = node_ancestors(s.tree, vr)
             for i in 0..chain.len() {
@@ -438,10 +438,33 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     }
 }
 
+priv fn draw_hotkey_badge(mut v: ui.View<Msg>, key: str, letter: str, active: bool, theme: ui.Theme) {
+    let accent = ui.Color.srgb(220, 38, 38, 1.0)
+    let bg = if active { accent.with_alpha(0.35) } else { ui.Color.srgb(39, 39, 45, 0.85) }
+    let border = if active { accent.with_alpha(0.85) } else { ui.Color.srgb(82, 82, 91, 0.75) }
+    let fg = if active { ui.Color.srgb(254, 202, 202, 1.0) } else { theme.muted }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        border_w: 1.0
+        border: .Some(border)
+        radius: 4.0
+    })
+    let letter_st = v.style(ui.Style {
+        font: ui.Font.sized(9.5, ui.FACE_MONO)
+        text_trim: ui.TextTrim.Cap
+        color: .Some(fg)
+    })
+    v.row(key, ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), style: st, align: .Center, justify: .Center }) { mut v =>
+        v.text("k", letter, letter_st)
+    }
+    v.decorative()
+}
+
 priv fn draw_option_button(
     mut v: ui.View<Msg>,
     key: str,
     label: str,
+    hotkey: str,
     active: bool,
     move msg: Msg,
     theme: ui.Theme,
@@ -455,8 +478,6 @@ priv fn draw_option_button(
     let fg = if active { ui.Color.srgb(252, 165, 165, 1.0) } else { theme.muted }
     let hover_fg = if active { ui.Color.srgb(254, 226, 226, 1.0) } else { theme.text }
     let st = v.style(ui.Style {
-        font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
-        text_trim: ui.TextTrim.Cap
         pad: ui.Insets.xy(9.0, 0.0)
         radius: 5.0
         bg: .Some(bg)
@@ -466,11 +487,20 @@ priv fn draw_option_button(
         border: .Some(border)
         hover_border: .Some(if active { accent } else { ui.Color.srgb(63, 63, 70, 1.0) })
         pressed_border: .Some(accent.with_alpha(0.8))
+    })
+    let label_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
+        text_trim: ui.TextTrim.Cap
         color: .Some(fg)
         hover_color: .Some(hover_fg)
         pressed_color: .Some(theme.text)
+        inherit_hover: true
     })
-    v.button_box(key, label, .Hug, .Fixed(24.0), st, move msg)
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(24.0), style: st, align: .Center, gap: 6.0 }) { mut v =>
+        v.text("label", label, label_st)
+        draw_hotkey_badge(mut v, "hotkey", hotkey, active, theme)
+    }
+    v.on_click(move msg)
 }
 
 priv fn draw_space_meter(mut v: ui.View<Msg>, s: State, vw: f32, track_st: ui.StyleId, muted_st: ui.StyleId) {
@@ -537,7 +567,7 @@ priv fn draw_caret_icon(mut v: ui.View<Msg>, key: str, ink: ui.Color, up: bool) 
     v.decorative()
 }
 
-priv fn draw_location_button(mut v: ui.View<Msg>, open: bool) {
+priv fn draw_location_button(mut v: ui.View<Msg>, open: bool, theme: ui.Theme) {
     let accent = ui.Color.srgb(220, 38, 38, 1.0)
     let bright = ui.Color.srgb(244, 244, 245, 1.0)
     let white = ui.Color.srgb(255, 255, 255, 1.0)
@@ -584,6 +614,7 @@ priv fn draw_location_button(mut v: ui.View<Msg>, open: bool) {
             draw_folder_icon(mut v, "ic", tile_ic)
         }
         v.text("lbl", "Location", fg_st)
+        draw_hotkey_badge(mut v, "hotkey", "V", open, theme)
         v.rect("div", ui.Box { w: .Fixed(1.0), h: .Fixed(11.0), style: div_st })
         draw_caret_icon(mut v, "caret", caret, open)
     }

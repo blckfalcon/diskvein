@@ -581,6 +581,27 @@ test "location picker draws Home first and accepts a folder path" {
     }
 }
 
+test "option buttons stay clickable and labelled with a hotkey hint" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
+        let s = sample_state()
+        let w = ui.Scene.open<Msg>(128, 800.0, 600.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(s, mut sh, text, draw)
+        let metric = ui.key("root").child("options").child("opt_metric")
+        assert w.a11y.speak(metric).contains("Metric: Bytes")
+        let btn = w.rect_of(metric) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        let x = btn.x + btn.w * 0.5
+        let y = btn.y + btn.h * 0.5
+        w.input_with(mut s, ui.Input.Move { x, y }, draw, scene_on)
+        let _ = w.step_with(s, mut sh, text, draw)
+        w.input_with(mut s, ui.Input.Down { x, y }, draw, scene_on)
+        w.input_with(mut s, ui.Input.Up { x, y }, draw, scene_on)
+        assert s.options.metric is .Files
+    }
+}
+
 test "location button toggles the picker with pointer clicks" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
         let s = sample_state()
