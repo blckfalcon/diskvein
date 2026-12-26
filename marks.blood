@@ -76,7 +76,7 @@ pub fn refresh_marks(mut marks: Vec<Mark>, tree: Tree) {
     while i > 0u64 {
         i -= 1u64
         let path = marks[i].path.clone()
-        if resolve_path(tree, path) is .Some(node) {
+        if resolve_path(tree, path) is .Some(node) && node_visible(tree, node) {
             let n = tree.nodes[node]
             marks[i].bytes = n.bytes
             marks[i].files = n.files

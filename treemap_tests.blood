@@ -112,6 +112,30 @@ test "layout depth one stops at direct children" {
     assert tiles[0].header is .None
 }
 
+test "layout ranks and skips zero values by active metric" {
+    let nodes: Vec<Node> = [
+        Node { name: "root", kind: .Dir, bytes: 210, files: 6, children: [1, 2, 3], category: .Other },
+        Node { name: "heavy.bin", kind: .File, bytes: 100, files: 1, children: [], category: .Other },
+        Node { name: "many", kind: .Dir, bytes: 10, files: 5, children: [], category: .Other },
+        Node { name: "link", kind: .Link, bytes: 100, files: 0, children: [], category: .Other },
+    ]
+    let by_files = Tree {
+        nodes
+        root: 0
+        path: "/sample"
+        total_bytes: 210
+        total_files: 6
+        unreadable: 0
+        root_ok: true
+        metric: .Files
+    }
+    let area = Rect { x: 0.0, y: 0.0, w: 800.0, h: 500.0 }
+    let tiles = layout(by_files, 0, area, LayoutOptions {})
+    assert tiles.len() == 2u64
+    assert tiles[0].node == 2u64
+    assert tiles[1].node == 1u64
+}
+
 test "layout merges the tail into Others" {
     let nodes: Vec<Node> = [
         Node { name: "root", kind: .Dir, bytes: 0, files: 0, children: [], category: .Other }

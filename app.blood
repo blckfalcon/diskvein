@@ -23,6 +23,11 @@ pub enum Msg {
     ConfirmRemoval
     CancelConfirm
     Rescan
+    RunScan
+    ToggleApparent
+    ToggleHidden
+    ToggleHardlinks
+    ToggleMetric
     OpenLocation
     CloseLocation
     LocationPath { value: str }
@@ -68,6 +73,7 @@ pub struct State {
     pub location_error: str = ""
     pub volumes: Vec<Volume> = []
     pub volume_highlight: u64 = 0
+    pub scanning: bool = false
 }
 
 pub fn default_location() -> str needs { std.sys.Env } {
@@ -91,10 +97,23 @@ pub fn space_summary(space: SpaceInfo, marks: [Mark]) -> str {
     out
 }
 
+pub fn short_value(tree: Tree, node: u64) -> str {
+    match tree.metric {
+        .Bytes => human_bytes_short(metric_value(tree, node))
+        .Files => human_count(metric_value(tree, node))
+    }
+}
+
 pub fn details_text(tree: Tree, node: u64) -> str {
     if node >= tree.nodes.len() { return "" }
     let n = tree.nodes[node]
     let path = node_path(tree, node) ?? ""
+    if tree.metric is .Files {
+        let pct: f64 = if tree.total_files > 0 {
+            n.files.to_f64() * 100.0 / tree.total_files.to_f64()
+        } else { 0.0 }
+        return "${n.name}  |  $path  |  ${human_count(n.files)} files  |  ${human_bytes(n.bytes)}  |  ${std.text.fmt_f64_fixed(pct, 1)}% of root"
+    }
     let pct: f64 = if tree.total_bytes > 0 {
         n.bytes.to_f64() * 100.0 / tree.total_bytes.to_f64()
     } else { 0.0 }
@@ -105,11 +124,12 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     let t = ui.Theme.dark()
     let bar_h: f32 = 46.0
     let crumb_h: f32 = 28.0
-    let footer_h: f32 = 54.0
+    let footer_h: f32 = if s.scanning { 72.0 } else { 54.0 }
     let help_h: f32 = if s.show_help { 92.0 } else { 0.0 }
     let vw = v.width()
     let vh = v.height()
-    let used_h = bar_h + crumb_h + footer_h + help_h
+    let options_h: f32 = if vh >= 220.0 { 30.0 } else { 0.0 }
+    let used_h = bar_h + options_h + crumb_h + footer_h + help_h
     let mosaic_h = if vh > used_h { vh - used_h } else { 0.0 }
     let panel_w: f32 = if s.review.is_closed() { 0.0 } else { 300.0 }
     let location_w: f32 = if s.location_open { 340.0 } else { 0.0 }
@@ -123,6 +143,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     let bar_st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(14.0, 4.0) })
     let track_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(70, 74, 82, 0.7)) })
     let crumb_st = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.xy(14.0, 3.0) })
+    let options_st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(14.0, 2.0) })
     let footer_st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(14.0, 8.0) })
     let panel_st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.all(12.0) })
     let title_st = v.style(ui.Style {
@@ -157,6 +178,15 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             v.text("title", title, title_st)
             draw_space_meter(mut v, s, vw, track_st, meter_st)
         }
+        if options_h > 0.0 {
+            let opts = current_scan_options(s)
+            v.row("options", ui.Box { h: .Fixed(options_h), style: options_st, align: .Center, gap: 6.0 }) { mut v =>
+                draw_option_button(mut v, "opt_apparent", if opts.apparent { "Size: Apparent" } else { "Size: Allocated" }, opts.apparent, Msg.ToggleApparent, t)
+                draw_option_button(mut v, "opt_hidden", if opts.include_hidden { "Hidden: shown" } else { "Hidden: hidden" }, opts.include_hidden, Msg.ToggleHidden, t)
+                draw_option_button(mut v, "opt_hardlinks", if opts.dedup_hardlinks { "Links: deduped" } else { "Links: all" }, opts.dedup_hardlinks, Msg.ToggleHardlinks, t)
+                draw_option_button(mut v, "opt_metric", if opts.metric is .Files { "Metric: Files" } else { "Metric: Bytes" }, opts.metric is .Files, Msg.ToggleMetric, t)
+            }
+        }
         v.row("crumbs", ui.Box { h: .Fixed(crumb_h), style: crumb_st, align: .Center, gap: 4.0 }) { mut v =>
             draw_location_button(mut v, s.location_open)
             v.text("location_sep", "›", muted_st)
@@ -175,7 +205,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             v.col("help", ui.Box { h: .Fixed(help_h), style: footer_st, gap: 2.0 }) { mut v =>
                 v.text("help_keys", "? toggle help   q / Cmd+Q / Ctrl+Q quit   Esc / Backspace up   Home scan root", muted_st)
                 v.text("help_nav", "Arrows select tiles   Click to zoom/select   Enter open/confirm   v location", muted_st)
-                v.text("help_mark", "Space marks selected   Ctrl/Cmd+click marks tile   c review   r rescan", muted_st)
+                v.text("help_mark", "Space marks   c review   r rescan   d apparent   i hidden   h links   m metric", muted_st)
             }
         }
         v.row("main", ui.Box { h: .Fixed(mosaic_h) }) { mut v =>
@@ -238,7 +268,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                     let label = node.name.clone()
                     let size = ""
                     if tile.rect.w >= 130.0 {
-                        size = human_bytes_short(node.bytes)
+                        size = short_value(s.tree, tile.node)
                         label.push("  ")
                         label.push(size)
                     }
@@ -256,7 +286,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                     let text_to_paint: Option<str> = if label_fits(full_w, lw, lh) {
                         .Some(label)
                     } else {
-                        if size.is_empty() { size = human_bytes_short(node.bytes) }
+                        if size.is_empty() { size = short_value(s.tree, tile.node) }
                         let suffix_chars = 4u64 + std.text.char_count(size)
                         let name_chars = std.text.char_count(node.name)
                         let full_chars = std.text.char_count(label)
@@ -314,6 +344,9 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             if !s.notice.is_empty() {
                 v.text("notice", s.notice, muted_st)
             }
+            if s.scanning {
+                v.text("scanning", "Scanning…", title_st)
+            }
         }
         v.key(.Escape, ui.Mods {}, Msg.Escape)
         v.key(.Backspace, ui.Mods {}, Msg.Up)
@@ -328,6 +361,10 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         v.key(.Char { ch: 63u32 }, ui.Mods { shift: true }, Msg.ToggleHelp)
         v.key(.Char { ch: 99u32 }, ui.Mods {}, Msg.OpenReview)
         v.key(.Char { ch: 114u32 }, ui.Mods {}, Msg.Rescan)
+        v.key(.Char { ch: 100u32 }, ui.Mods {}, Msg.ToggleApparent)
+        v.key(.Char { ch: 105u32 }, ui.Mods {}, Msg.ToggleHidden)
+        v.key(.Char { ch: 104u32 }, ui.Mods {}, Msg.ToggleHardlinks)
+        v.key(.Char { ch: 109u32 }, ui.Mods {}, Msg.ToggleMetric)
         v.key(.Char { ch: 118u32 }, ui.Mods {}, Msg.OpenLocation)
         v.key(.Char { ch: 108u32 }, ui.Mods {}, Msg.OpenLocation)
         v.key(.Char { ch: 111u32 }, ui.Mods { cmd: true }, Msg.OpenLocation)
@@ -338,6 +375,41 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         v.key(.Char { ch: 113u32 }, ui.Mods { cmd: true }, Msg.Quit)
         v.key(.Char { ch: 113u32 }, ui.Mods { ctrl: true }, Msg.Quit)
     }
+}
+
+priv fn draw_option_button(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    active: bool,
+    move msg: Msg,
+    theme: ui.Theme,
+) {
+    let accent = ui.Color.srgb(220, 38, 38, 1.0)
+    let chip = ui.Color.srgb(24, 24, 27, 1.0)
+    let chip_hi = ui.Color.srgb(31, 31, 36, 1.0)
+    let bg = if active { ui.Color.over_srgb(theme.surface, accent, 0.22) } else { chip }
+    let hover_bg = if active { ui.Color.over_srgb(theme.surface, accent, 0.30) } else { chip_hi }
+    let border = if active { accent.with_alpha(0.65) } else { ui.Color.srgb(44, 44, 50, 1.0) }
+    let fg = if active { ui.Color.srgb(252, 165, 165, 1.0) } else { theme.muted }
+    let hover_fg = if active { ui.Color.srgb(254, 226, 226, 1.0) } else { theme.text }
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
+        text_trim: ui.TextTrim.Cap
+        pad: ui.Insets.xy(9.0, 0.0)
+        radius: 5.0
+        bg: .Some(bg)
+        hover_bg: .Some(hover_bg)
+        pressed_bg: .Some(ui.Color.over_srgb(hover_bg, accent, 0.12))
+        border_w: 1.0
+        border: .Some(border)
+        hover_border: .Some(if active { accent } else { ui.Color.srgb(63, 63, 70, 1.0) })
+        pressed_border: .Some(accent.with_alpha(0.8))
+        color: .Some(fg)
+        hover_color: .Some(hover_fg)
+        pressed_color: .Some(theme.text)
+    })
+    v.button_box(key, label, .Hug, .Fixed(24.0), st, move msg)
 }
 
 priv fn draw_space_meter(mut v: ui.View<Msg>, s: State, vw: f32, track_st: ui.StyleId, muted_st: ui.StyleId) {
@@ -692,11 +764,14 @@ priv fn collect_visible(tree: Tree, root: u64, depth: u32, mut out: Vec<u64>) {
     if root >= tree.nodes.len() { return }
     let ranked: Vec<(u64, u64)> = []
     for child in tree.nodes[root].children {
-        let value = tree.nodes[child].bytes
+        let value = metric_value(tree, child)
         if value > 0 { ranked.push((value, child)) }
     }
     if ranked.is_empty() { return }
-    ranked.sort_by { a, b => b.0.cmp(a.0) }
+    ranked.sort_by { a, b =>
+        if a.0 != b.0 { b.0.cmp(a.0) }
+        else { tree.nodes[a.1].name.cmp(tree.nodes[b.1].name) }
+    }
     let kept = std.num.min<u64>(ranked.len(), 96)
     for i in 0..kept {
         let child = ranked[i].1
@@ -776,7 +851,7 @@ pub fn open_location_path(mut s: State, raw: str) -> bool
         s.location_error = "cannot open that directory"
         return false
     }
-    let fresh = scan(path, s.options)
+    let fresh = scan(path, current_scan_options(s))
     if !fresh.root_ok {
         s.location_error = "cannot read ${path}"
         return false
@@ -858,10 +933,70 @@ priv fn refresh_measured_space(mut s: State) needs { SpaceStatvfs } {
     }
 }
 
+pub fn current_scan_options(s: State) -> ScanOptions {
+    if s.tree.measured {
+        let opts = s.options
+        opts.apparent = s.tree.apparent
+        opts.include_hidden = s.tree.include_hidden
+        opts.dedup_hardlinks = s.tree.dedup_hardlinks
+        opts.metric = s.tree.metric
+        opts
+    } else {
+        s.options
+    }
+}
+
+priv fn apply_options(mut s: State, options: ScanOptions, notice: str) {
+    let vr_path = node_path(s.tree, view_root_of(s)) ?? s.path.clone()
+    let sel_path: Option<str> = if s.selected is .Some(n) { node_path(s.tree, n) } else { .None }
+    s.options = options
+    s.tree = reproject(move s.tree, options)
+    let vr = resolve_path(s.tree, vr_path) ?? s.tree.root
+    s.view_root = if node_visible(s.tree, vr) { vr } else { s.tree.root }
+    if sel_path is .Some(p) {
+        let sel = resolve_path(s.tree, p)
+        if sel is .Some(n) && node_visible(s.tree, n) {
+            s.selected = sel
+        } else {
+            s.selected = .None
+        }
+    } else {
+        s.selected = .None
+    }
+    s.hover = .None
+    refresh_marks(mut s.marks, s.tree)
+    s.free_after = .None
+    s.notice = notice.clone()
+}
+
+priv fn toggle_apparent(mut s: State) {
+    let opts = current_scan_options(s)
+    opts.apparent = !opts.apparent
+    apply_options(mut s, opts, if opts.apparent { "apparent size" } else { "allocated size" })
+}
+
+priv fn toggle_hidden(mut s: State) {
+    let opts = current_scan_options(s)
+    opts.include_hidden = !opts.include_hidden
+    apply_options(mut s, opts, if opts.include_hidden { "hidden entries shown" } else { "hidden entries excluded" })
+}
+
+priv fn toggle_hardlinks(mut s: State) {
+    let opts = current_scan_options(s)
+    opts.dedup_hardlinks = !opts.dedup_hardlinks
+    apply_options(mut s, opts, if opts.dedup_hardlinks { "hardlinks deduplicated" } else { "hardlinks counted each" })
+}
+
+priv fn toggle_metric(mut s: State) {
+    let opts = current_scan_options(s)
+    opts.metric = opts.metric.toggled()
+    apply_options(mut s, opts, if opts.metric is .Files { "ranking by files" } else { "ranking by bytes" })
+}
+
 priv fn rescan_state(mut s: State) needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks, SpaceStatvfs } {
     let vr_path = node_path(s.tree, view_root_of(s)) ?? s.path.clone()
     let sel_path: Option<str> = if s.selected is .Some(n) { node_path(s.tree, n) } else { .None }
-    let fresh = scan(s.path, s.options)
+    let fresh = scan(s.path, current_scan_options(s))
     if !fresh.root_ok {
         s.notice = "rescan failed"
         return
@@ -899,7 +1034,7 @@ priv fn perform_removal(mut s: State, mode: RemovalMode) needs { std.sys.Fs, std
         s.notice = "removed ${outcome.removed} path(s)"
     }
     let vr_path = node_path(s.tree, view_root_of(s)) ?? s.path.clone()
-    let fresh = scan(s.path, s.options)
+    let fresh = scan(s.path, current_scan_options(s))
     if fresh.root_ok {
         s.tree = fresh
         s.view_root = resolve_path(s.tree, vr_path) ?? s.tree.root
@@ -1004,6 +1139,17 @@ priv fn step_review(mut s: State, move msg: Msg) -> bool needs { std.sys.Fs, std
 }
 
 pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, SpaceStatvfs } {
+    if s.scanning {
+        match move msg {
+            .RunScan => {
+                rescan_state(mut s)
+                s.scanning = false
+            }
+            .Quit => cmds.quit()
+            _ => {}
+        }
+        return
+    }
     if s.location_open {
         match move msg {
             .LocationPath { value } => {
@@ -1131,7 +1277,24 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         .ConfirmRemoval => {}
         .CancelConfirm => {}
         .Rescan => {
-            if s.review.is_closed() { rescan_state(mut s) }
+            if s.review.is_closed() {
+                s.scanning = true
+                s.notice = ""
+                cmds.after(std.time.millis(32i64), Msg.RunScan)
+            }
+        }
+        .RunScan => {}
+        .ToggleApparent => {
+            if s.review.is_closed() { toggle_apparent(mut s) }
+        }
+        .ToggleHidden => {
+            if s.review.is_closed() { toggle_hidden(mut s) }
+        }
+        .ToggleHardlinks => {
+            if s.review.is_closed() { toggle_hardlinks(mut s) }
+        }
+        .ToggleMetric => {
+            if s.review.is_closed() { toggle_metric(mut s) }
         }
         .OpenLocation => {
             if s.review.is_closed() { show_location_picker(mut s) }
@@ -1145,9 +1308,16 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
 
 pub fn run(move path: str, move tree: Tree) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, SpaceStatvfs } {
     let vr = tree.root
+    let options = ScanOptions {
+        apparent: tree.apparent
+        one_filesystem: true
+        dedup_hardlinks: tree.dedup_hardlinks
+        include_hidden: tree.include_hidden
+        metric: tree.metric
+    }
     let space = space_info(path)
     let free_bytes: Option<u64> = if space is .Some(s) { .Some(s.available) } else { .None }
-    ui.app.run("diskvein", 1180.0, 760.0, State { path, tree, view_root: vr, space, free_bytes }, draw,
+    ui.app.run("diskvein", 1180.0, 760.0, State { path, tree, view_root: vr, space, free_bytes, options }, draw,
         |mut st: State, move msg: Msg, mut cmds: ui.Cmds<Msg>| {
             on(mut st, move msg, mut cmds)
         })

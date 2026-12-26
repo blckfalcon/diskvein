@@ -145,3 +145,142 @@ test "scan works over virtual std.sys.MemFs" {
         assert node_path(tree, d) is .Some("/virtual/sub")
     }
 }
+
+test "reproject matches apparent, hidden, dedup, and files accounting" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("dv-reproject")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all(t.join("sub")?)?
+        std.sys.Fs.make_dir_all(t.join(".cache")?)?
+        std.sys.write_text(t.join("a.bin")?, "0123456789")?
+        std.sys.write_text(t.join("sub/s.bin")?, "hello")?
+        std.sys.write_text(t.join(".hidden.bin")?, "secret")?
+        std.sys.write_text(t.join(".cache/c.bin")?, "cache!")?
+        let h1 = t.join("h1.bin")?
+        let h2 = t.join("h2.bin")?
+        std.sys.write_text(h1, "link")?
+        std.os.link_bytes(std.bytes.of_str(h1), std.bytes.of_str(h2))?
+
+        let base = ScanOptions.defaults()
+        let tree = scan(t.path(), base)
+        assert tree.root_ok
+        assert tree.total_files == 6u64
+        let alloc_total = tree.total_bytes
+        assert alloc_total > 0u64
+        let hidden_leaf = resolve_path(tree, t.join(".hidden.bin")?) ?? NO_NODE
+        let hidden_deep = resolve_path(tree, t.join(".cache/c.bin")?) ?? NO_NODE
+        assert hidden_leaf != NO_NODE && hidden_deep != NO_NODE
+        let hidden_alloc = tree.nodes[hidden_leaf].allocated + tree.nodes[hidden_deep].allocated
+        let hidden_apparent = tree.nodes[hidden_leaf].apparent + tree.nodes[hidden_deep].apparent
+        assert hidden_apparent == 12u64
+
+        let app_opts = base
+        app_opts.apparent = true
+        let app_tree = reproject(move tree, app_opts)
+        assert app_tree.total_bytes == 31u64
+        assert app_tree.total_files == 6u64
+        assert app_tree.nodes[app_tree.root].bytes == 31u64
+
+        let hidden_opts = app_opts
+        hidden_opts.include_hidden = false
+        let hidden_tree = reproject(move app_tree, hidden_opts)
+        assert hidden_tree.total_bytes == 31u64 - 12u64
+        assert hidden_tree.total_files == 4u64
+        assert hidden_tree.nodes[hidden_tree.root].bytes == 19u64
+
+        let expanded_opts = app_opts
+        expanded_opts.include_hidden = true
+        expanded_opts.dedup_hardlinks = false
+        let expanded = reproject(move hidden_tree, expanded_opts)
+        assert expanded.total_bytes == 35u64
+        assert expanded.total_files == 6u64
+
+        let metric_opts = app_opts
+        metric_opts.metric = .Files
+        let metric_tree = reproject(move expanded, metric_opts)
+        assert metric_tree.metric is .Files
+        assert metric_tree.total_files == 6u64
+        assert metric_tree.total_bytes == 31u64
+        let a_node = resolve_path(metric_tree, t.join("a.bin")?) ?? NO_NODE
+        assert metric_value(metric_tree, a_node) == 1u64
+
+        let back_opts = base
+        let restored = reproject(move metric_tree, back_opts)
+        assert restored.metric is .Bytes
+        assert restored.total_bytes == alloc_total
+        assert restored.total_files == 6u64
+
+        let hid_alloc_opts = base
+        hid_alloc_opts.include_hidden = false
+        let hid_alloc = reproject(move restored, hid_alloc_opts)
+        assert hid_alloc.total_bytes == alloc_total - hidden_alloc
+        assert hid_alloc.total_files == 4u64
+    }
+}
+
+test "hidden hardlinks do not suppress visible copies" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("dv-hidden-link")?
+        defer std.test.TempDir.close_quiet(move t)
+        let hidden = t.join(".hide.bin")?
+        let shown = t.join("show.bin")?
+        std.sys.write_text(hidden, "123456")?
+        std.os.link_bytes(std.bytes.of_str(hidden), std.bytes.of_str(shown))?
+
+        let opts = ScanOptions.defaults()
+        opts.apparent = true
+        let tree = scan(t.path(), opts)
+        assert tree.root_ok && tree.total_bytes == 6u64 && tree.total_files == 2u64
+        let opts2 = opts
+        opts2.include_hidden = false
+        let visible = reproject(move tree, opts2)
+        assert visible.total_bytes == 6u64
+        assert visible.total_files == 1u64
+        assert visible.nodes[visible.root].bytes == 6u64
+    }
+}
+
+test "distinct hardlink groups each keep their bytes" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("dv-two-links")?
+        defer std.test.TempDir.close_quiet(move t)
+        let a = t.join("a.bin")?
+        let b = t.join("b.bin")?
+        let c = t.join("c.bin")?
+        let d = t.join("d.bin")?
+        std.sys.write_text(a, "1234")?
+        std.os.link_bytes(std.bytes.of_str(a), std.bytes.of_str(b))?
+        std.sys.write_text(c, "12345678")?
+        std.os.link_bytes(std.bytes.of_str(c), std.bytes.of_str(d))?
+        let opts = ScanOptions.defaults()
+        opts.apparent = true
+        let tree = scan(t.path(), opts)
+        assert tree.root_ok
+        assert tree.total_files == 4u64
+        assert tree.total_bytes == 12u64
+    }
+}
+
+test "virtual std.sys.MemFs projection honors hidden and files metric" {
+    provide { std.sys.MemFs, std.os.Libc, std.tasks.PoolTasks } {
+        std.sys.Fs.create_dir("/virt2")?
+        std.sys.write_text("/virt2/visible.bin", "123")?
+        std.sys.write_text("/virt2/.secret.bin", "12345")?
+        let opts = ScanOptions.defaults()
+        opts.apparent = true
+        let tree = scan("/virt2", opts)
+        assert tree.root_ok && tree.total_bytes == 8u64 && tree.total_files == 2u64
+        let hidden_opts = opts
+        hidden_opts.include_hidden = false
+        let visible = reproject(move tree, hidden_opts)
+        assert visible.total_bytes == 3u64
+        assert visible.total_files == 1u64
+        let files_opts = hidden_opts
+        files_opts.include_hidden = true
+        files_opts.metric = .Files
+        let files = reproject(move visible, files_opts)
+        assert files.total_bytes == 8u64
+        assert files.total_files == 2u64
+        assert files.metric is .Files
+    }
+}

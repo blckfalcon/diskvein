@@ -653,6 +653,115 @@ test "home is the default location" {
     }
 }
 
+test "option toggles reproject without rescanning and preserve view, marks, and selection" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
+        let t = std.test.TempDir.with_prefix("dv-options")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path()
+        let many = t.join("many")?
+        let big = t.join("big")?
+        std.sys.Fs.make_dir_all(many)?
+        std.sys.Fs.make_dir_all(big)?
+        for i in 0..5u64 {
+            std.sys.write_text(std.path.join(many, "m${i}.bin"), "x")?
+        }
+        std.sys.write_text(std.path.join(big, "big.bin"), "01234567890123456789012345678901234567890123456789")?
+        let hidden_path = t.join(".secret.bin")?
+        std.sys.write_text(hidden_path, "0123456789")?
+        let h1 = t.join("h1.bin")?
+        let h2 = t.join("h2.bin")?
+        std.sys.write_text(h1, "abc")?
+        std.os.link_bytes(std.bytes.of_str(h1), std.bytes.of_str(h2))?
+        let added_path = t.join("added.bin")?
+        let selected_path = std.path.join(many, "m0.bin")
+
+        let opts = ScanOptions.defaults()
+        opts.apparent = true
+        let tree = scan(root, opts)
+        let many_id = resolve_path(tree, many) ?? NO_NODE
+        let big_id = resolve_path(tree, big) ?? NO_NODE
+        let hidden_id = resolve_path(tree, hidden_path) ?? NO_NODE
+        let selected_id = resolve_path(tree, selected_path) ?? NO_NODE
+        assert many_id != NO_NODE && big_id != NO_NODE && hidden_id != NO_NODE && selected_id != NO_NODE
+        assert tree.total_bytes == 68u64 && tree.total_files == 9u64
+
+        let s = State { path: root.clone(), tree, view_root: many_id, selected: .Some(selected_id) }
+        s.marks.push(Mark { path: hidden_path.clone(), bytes: 10, files: 1, is_dir: false, on_volume: true })
+        s.marks.push(mark_node(s.tree, selected_id, true) ?? Mark { path: "", bytes: 0, files: 0, is_dir: false })
+        std.sys.write_text(added_path, "new!")?
+
+        let w = ui.Scene.open<Msg>(128, 800.0, 600.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(s, mut sh, text, draw)
+        assert visible_nodes(s.tree, s.tree.root)[0] == big_id
+
+        w.input_with(mut s, ui.Input.Key { key: .Char { ch: 100u32 } }, draw, scene_on)
+        assert !s.options.apparent
+        assert s.tree.total_bytes != 68u64
+        let view_path = node_path(s.tree, s.view_root) ?? ""
+        assert view_path == many
+        assert (s.selected ?? NO_NODE) == selected_id
+        assert resolve_path(s.tree, added_path) is .None
+        w.input_with(mut s, ui.Input.Key { key: .Char { ch: 100u32 } }, draw, scene_on)
+        assert s.options.apparent
+        assert s.tree.total_bytes == 68u64
+
+        ui.dispatch_with(mut w, mut s, Msg.ToggleHidden, draw, scene_on)
+        assert !s.options.include_hidden
+        assert s.tree.total_bytes == 58u64 && s.tree.total_files == 8u64
+        assert !node_visible(s.tree, hidden_id)
+        assert s.tree.nodes[hidden_id].bytes == 0
+        assert s.marks.len() == 1u64 && s.marks[0u64].path == selected_path
+        let view_path = node_path(s.tree, s.view_root) ?? ""
+        assert view_path == many
+        assert (s.selected ?? NO_NODE) == selected_id
+        assert resolve_path(s.tree, added_path) is .None
+        ui.dispatch_with(mut w, mut s, Msg.ToggleHidden, draw, scene_on)
+        assert s.options.include_hidden
+        assert s.tree.total_bytes == 68u64 && s.tree.total_files == 9u64
+        assert s.marks.len() == 1u64
+
+        ui.dispatch_with(mut w, mut s, Msg.ToggleMetric, draw, scene_on)
+        assert s.options.metric is .Files
+        assert s.tree.total_bytes == 68u64 && s.tree.total_files == 9u64
+        assert visible_nodes(s.tree, s.tree.root)[0] == many_id
+        assert details_text(s.tree, many_id).contains("5 files")
+        assert short_value(s.tree, many_id) == human_count(5)
+        let view_path = node_path(s.tree, s.view_root) ?? ""
+        assert view_path == many
+        assert (s.selected ?? NO_NODE) == selected_id
+        ui.dispatch_with(mut w, mut s, Msg.ToggleMetric, draw, scene_on)
+        assert s.options.metric is .Bytes
+        assert visible_nodes(s.tree, s.tree.root)[0] == big_id
+
+        ui.dispatch_with(mut w, mut s, Msg.ToggleHardlinks, draw, scene_on)
+        assert !s.options.dedup_hardlinks
+        assert s.tree.total_bytes == 71u64 && s.tree.total_files == 9u64
+        ui.dispatch_with(mut w, mut s, Msg.ToggleHardlinks, draw, scene_on)
+        assert s.options.dedup_hardlinks
+        assert s.tree.total_bytes == 68u64 && s.tree.total_files == 9u64
+        assert resolve_path(s.tree, added_path) is .None
+
+        ui.dispatch_with(mut w, mut s, Msg.Rescan, draw, scene_on)
+        assert s.scanning
+        assert resolve_path(s.tree, added_path) is .None
+        let _ = w.step_with(s, mut sh, text, draw)
+        let scanning_label = w.a11y.speak(ui.key("root").child("footer").child("scanning"))
+        assert scanning_label.contains("Scanning")
+        ui.dispatch_with(mut w, mut s, Msg.RunScan, draw, scene_on)
+        assert !s.scanning
+        assert resolve_path(s.tree, added_path) is .Some(_)
+        assert s.tree.total_bytes == 72u64 && s.tree.total_files == 10u64
+        let view_path = node_path(s.tree, s.view_root) ?? ""
+        assert view_path == many
+        assert s.selected is .Some(_)
+        assert (node_path(s.tree, s.selected ?? NO_NODE) ?? "") == selected_path
+        assert s.marks.len() == 1u64
+    }
+}
+
 test "permanent removal needs confirmation, removes only marks, and re-measures free space" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
         let t = std.test.TempDir.with_prefix("dv-ui-remove")?

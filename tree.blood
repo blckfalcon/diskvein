@@ -3,6 +3,16 @@ namespace diskvein
 @derive(Copy, Eq, Show)
 pub enum Kind { Dir, File, Link, Other }
 
+@derive(Copy, Eq, Show)
+pub enum Metric { Bytes, Files }
+
+pub fn Metric.toggled(metric: Metric) -> Metric {
+    match metric {
+        .Bytes => .Files
+        .Files => .Bytes
+    }
+}
+
 @derive(Show)
 pub struct Node {
     pub name: str
@@ -12,6 +22,15 @@ pub struct Node {
     pub children: Vec<u64>
     pub category: Category
     pub parent: u64 = NO_NODE
+    pub allocated: u64 = 0
+    pub apparent: u64 = 0
+    pub raw_files: u64 = 0
+    pub hidden: bool = false
+    pub measured: bool = false
+    pub hardlinked: bool = false
+    pub link_dev: u64 = 0
+    pub link_ino: u64 = 0
+    pub link_ino_hi: u64 = 0
 }
 
 pub struct Tree {
@@ -22,6 +41,11 @@ pub struct Tree {
     pub total_files: u64
     pub unreadable: u64
     pub root_ok: bool
+    pub apparent: bool = false
+    pub include_hidden: bool = true
+    pub dedup_hardlinks: bool = true
+    pub metric: Metric = .Bytes
+    pub measured: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -29,23 +53,38 @@ pub struct ScanOptions {
     pub apparent: bool
     pub one_filesystem: bool
     pub dedup_hardlinks: bool
+    pub include_hidden: bool = true
+    pub metric: Metric = .Bytes
 }
 
 pub fn ScanOptions.defaults() -> ScanOptions {
-    ScanOptions { apparent: false, one_filesystem: true, dedup_hardlinks: true }
+    ScanOptions {
+        apparent: false
+        one_filesystem: true
+        dedup_hardlinks: true
+        include_hidden: true
+        metric: .Bytes
+    }
 }
 
 priv const PAR_MIN_ENTRIES: u64 = 16u64
 
 priv struct ScanPart {
     nodes: Vec<Node>
-    hard: Vec<(u64, u64)>
     unreadable: u64
 }
 
 priv struct DirChild {
     name: str
     category: Category
+    hidden: bool
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv struct LinkKey {
+    dev: u64
+    ino: u64
+    ino_hi: u64
 }
 
 pub fn scan(path: str, options: ScanOptions) -> Tree
@@ -89,31 +128,32 @@ pub fn scan(path: str, options: ScanOptions) -> Tree
     defer std.os.DirFd.close_quiet(move dir)
     let part = new_dir_part(path, .Other)
     scan_dir_into(std.os.DirFd.borrow_dir(dir), mut part, root_dev, options)
-    finish_host_tree(path, move part)
+    finish_host_tree(path, move part, options)
 }
 
-priv fn finish_host_tree(path: str, move part: ScanPart) -> Tree {
+priv fn finish_host_tree(path: str, move part: ScanPart, options: ScanOptions) -> Tree {
     let unreadable = part.unreadable
-    let hard = part.hard
     let nodes = part.nodes
-    let changed = apply_hardlink_dedup(mut nodes, hard)
-    let total_bytes = if nodes.len() > 0u64 { nodes[0].bytes } else { 0u64 }
-    let total_files = if nodes.len() > 0u64 { nodes[0].files } else { 0u64 }
-    let _ = changed
-    Tree {
+    let tree = Tree {
         nodes
         root: 0
         path: path.clone()
-        total_bytes
-        total_files
+        total_bytes: 0
+        total_files: 0
         unreadable
         root_ok: true
+        apparent: options.apparent
+        include_hidden: options.include_hidden
+        dedup_hardlinks: options.dedup_hardlinks
+        metric: options.metric
+        measured: true
     }
+    reproject_tree(mut tree, options)
+    tree
 }
 
 priv struct FsCtx {
     nodes: Vec<Node>
-    seen: Set<u64>
     unreadable: u64
 }
 
@@ -121,7 +161,6 @@ priv fn scan_fs(path: str, root_dev: u64, options: ScanOptions) -> Tree
     needs { std.sys.Fs } {
     let ctx = FsCtx {
         nodes: []
-        seen: Set.new()
         unreadable: 0
     }
     ctx.nodes.push(Node {
@@ -132,19 +171,28 @@ priv fn scan_fs(path: str, root_dev: u64, options: ScanOptions) -> Tree
         children: []
         category: .Other
         parent: NO_NODE
+        measured: true
     })
     let totals = scan_fs_dir(mut ctx, 0u64, path, root_dev, options)
     let nodes = ctx.nodes
     let unreadable = ctx.unreadable
-    Tree {
+    let tree = Tree {
         nodes
         root: 0
         path: path.clone()
-        total_bytes: totals.0
-        total_files: totals.1
+        total_bytes: 0
+        total_files: 0
         unreadable
         root_ok: true
+        apparent: options.apparent
+        include_hidden: options.include_hidden
+        dedup_hardlinks: options.dedup_hardlinks
+        metric: options.metric
+        measured: true
     }
+    reproject_tree(mut tree, options)
+    let _ = totals
+    tree
 }
 
 priv fn scan_fs_dir(
@@ -153,7 +201,7 @@ priv fn scan_fs_dir(
     dir_path: str,
     root_dev: u64,
     options: ScanOptions,
-) -> (u64, u64) needs { std.sys.Fs } {
+) -> (u64, u64, u64) needs { std.sys.Fs } {
     let entries = try { std.sys.Fs.list(dir_path)? } catch {
         std.sys.IoError { .. } => {
             ctx.unreadable += 1
@@ -161,7 +209,8 @@ priv fn scan_fs_dir(
         }
     }
     let parent_category = ctx.nodes[dir_id].category
-    let total_bytes: u64 = 0
+    let total_alloc: u64 = 0
+    let total_apparent: u64 = 0
     let total_files: u64 = 0
     for entry in entries {
         let child_path = std.path.join(dir_path, entry.name)
@@ -171,6 +220,7 @@ priv fn scan_fs_dir(
                 continue
             }
         }
+        let hidden = entry.hidden || entry.name.starts_with(".")
         if meta.kind == .Dir {
             if options.one_filesystem && meta.dev != root_dev { continue }
             let category = category_of_name(entry.name) ?? parent_category
@@ -183,47 +233,62 @@ priv fn scan_fs_dir(
                 children: []
                 category
                 parent: dir_id
+                hidden
+                measured: true
             })
             ctx.nodes[dir_id].children.push(child_id)
             let sub = scan_fs_dir(mut ctx, child_id, child_path, root_dev, options)
-            ctx.nodes[child_id].bytes = sub.0
-            ctx.nodes[child_id].files = sub.1
-            total_bytes += sub.0
-            total_files += sub.1
+            ctx.nodes[child_id].allocated = sub.0
+            ctx.nodes[child_id].apparent = sub.1
+            ctx.nodes[child_id].raw_files = sub.2
+            total_alloc += sub.0
+            total_apparent += sub.1
+            total_files += sub.2
             continue
         }
-        let bytes: u64 = 0
+        let alloc: u64 = 0
+        let apparent: u64 = 0
         let files: u64 = 0
         let node_kind = Kind.Other
         if meta.kind == .File {
             node_kind = .File
             files = 1
-            bytes = meta.len
-            if options.dedup_hardlinks && meta.nlink > 1 {
-                let fresh = ctx.seen.insert(meta.inode)
-                if !fresh { bytes = 0 }
-            }
+            alloc = meta.len
+            apparent = meta.len
         } else if meta.kind == .Symlink {
             node_kind = .Link
-            bytes = meta.len
+            alloc = meta.len
+            apparent = meta.len
         }
+        let hardlinked = node_kind == .File && meta.nlink > 1u64
         let child_id = ctx.nodes.len()
         ctx.nodes.push(Node {
             name: entry.name.clone()
             kind: node_kind
-            bytes
-            files
+            bytes: 0
+            files: 0
             children: []
             category: parent_category
             parent: dir_id
+            allocated: alloc
+            apparent: apparent
+            raw_files: files
+            hidden
+            measured: true
+            hardlinked
+            link_dev: if hardlinked { meta.dev } else { 0u64 }
+            link_ino: if hardlinked { meta.inode } else { 0u64 }
+            link_ino_hi: if hardlinked { meta.inode_hi } else { 0u64 }
         })
         ctx.nodes[dir_id].children.push(child_id)
-        total_bytes += bytes
+        total_alloc += alloc
+        total_apparent += apparent
         total_files += files
     }
-    ctx.nodes[dir_id].bytes = total_bytes
-    ctx.nodes[dir_id].files = total_files
-    (total_bytes, total_files)
+    ctx.nodes[dir_id].allocated = total_alloc
+    ctx.nodes[dir_id].apparent = total_apparent
+    ctx.nodes[dir_id].raw_files = total_files
+    (total_alloc, total_apparent, total_files)
 }
 
 priv fn new_dir_part(name: str, category: Category) -> ScanPart {
@@ -236,8 +301,9 @@ priv fn new_dir_part(name: str, category: Category) -> ScanPart {
         children: []
         category
         parent: NO_NODE
+        measured: true
     })
-    ScanPart { nodes, hard: [], unreadable: 0 }
+    ScanPart { nodes, unreadable: 0 }
 }
 
 priv fn scan_child_part(
@@ -247,6 +313,7 @@ priv fn scan_child_part(
     options: ScanOptions,
 ) -> ScanPart needs { std.os.Libc, std.tasks.Tasks } {
     let part = new_dir_part(child.name, child.category)
+    part.nodes[0].hidden = child.hidden
     let dir = try { std.os.BorrowedDirFd.open_dir_at_nofollow(parent, child.name)? } catch {
         std.os.Errno { .. } => {
             part.unreadable += 1
@@ -292,39 +359,49 @@ priv fn scan_dir_into(
         }
         let meta = std.sys.stat_meta(st)
         let name = entries[i].name
+        let hidden = entries[i].hidden || name.starts_with(".")
         if meta.kind == .Dir {
             if options.one_filesystem && meta.dev != root_dev { continue }
             let category = category_of_name(name) ?? parent_category
-            dirs.push(DirChild { name: name.clone(), category })
+            dirs.push(DirChild { name: name.clone(), category, hidden })
             continue
         }
-        let bytes: u64 = 0
+        let alloc: u64 = 0
+        let apparent: u64 = 0
         let files: u64 = 0
+        let blocks = std.sys.stat_blocks(st)
+        if blocks > 0 {
+            alloc = blocks.to_u64() * 512
+        }
+        apparent = meta.len
         let node_kind = Kind.Other
         if meta.kind == .File {
             node_kind = .File
             files = 1
-            bytes = measure_bytes(st, meta.len, options)
         } else if meta.kind == .Symlink {
             node_kind = .Link
-            bytes = measure_bytes(st, meta.len, options)
         }
+        let hardlinked = node_kind == .File && meta.nlink > 1u64
         let child_id = part.nodes.len()
         part.nodes.push(Node {
             name: name.clone()
             kind: node_kind
-            bytes
-            files
+            bytes: 0
+            files: 0
             children: []
             category: parent_category
             parent: 0
+            allocated: alloc
+            apparent: apparent
+            raw_files: files
+            hidden
+            measured: true
+            hardlinked
+            link_dev: if hardlinked { meta.dev } else { 0u64 }
+            link_ino: if hardlinked { meta.inode } else { 0u64 }
+            link_ino_hi: if hardlinked { meta.inode_hi } else { 0u64 }
         })
         part.nodes[0].children.push(child_id)
-        part.nodes[0].bytes += bytes
-        part.nodes[0].files += files
-        if options.dedup_hardlinks && meta.nlink > 1 && node_kind == .File {
-            part.hard.push((child_id, meta.inode))
-        }
     }
 
     let child_parts: Vec<ScanPart> = []
@@ -337,15 +414,13 @@ priv fn scan_dir_into(
         }
     }
     while child_parts.len() > 0u64 {
-        let cp = child_parts.pop() ?? ScanPart { nodes: [], hard: [], unreadable: 0 }
+        let cp = child_parts.pop() ?? ScanPart { nodes: [], unreadable: 0 }
         merge_part(mut part, move cp)
     }
 }
 
 priv fn merge_part(mut parent: ScanPart, move child: ScanPart) {
     let offset = parent.nodes.len()
-    let child_root_bytes = child.nodes[0].bytes
-    let child_root_files = child.nodes[0].files
     let child_count = child.nodes.len()
     for j in 0..child_count {
         let cn = child.nodes[j]
@@ -360,53 +435,109 @@ priv fn merge_part(mut parent: ScanPart, move child: ScanPart) {
             children: kids
             category: cn.category
             parent: node_parent
+            allocated: cn.allocated
+            apparent: cn.apparent
+            raw_files: cn.raw_files
+            hidden: cn.hidden
+            measured: cn.measured
+            hardlinked: cn.hardlinked
+            link_dev: cn.link_dev
+            link_ino: cn.link_ino
+            link_ino_hi: cn.link_ino_hi
         })
     }
     parent.nodes[0].children.push(offset)
-    parent.nodes[0].bytes += child_root_bytes
-    parent.nodes[0].files += child_root_files
     parent.unreadable += child.unreadable
-    for h in child.hard {
-        parent.hard.push((h.0 + offset, h.1))
+}
+
+pub fn metric_value(tree: Tree, node: u64) -> u64 {
+    if node >= tree.nodes.len() { return 0 }
+    match tree.metric {
+        .Bytes => tree.nodes[node].bytes
+        .Files => tree.nodes[node].files
     }
 }
 
-priv fn apply_hardlink_dedup(mut nodes: Vec<Node>, hard: Vec<(u64, u64)>) -> bool {
-    let seen: Set<u64> = Set.new()
-    let changed = false
-    for h in hard {
-        let fresh = seen.insert(h.1)
-        if !fresh && h.0 < nodes.len() && nodes[h.0].bytes != 0u64 {
-            nodes[h.0].bytes = 0
-            changed = true
-        }
+pub fn node_visible(tree: Tree, node: u64) -> bool {
+    if node >= tree.nodes.len() { return false }
+    if tree.include_hidden { return true }
+    if node == tree.root { return true }
+    let cur = node
+    while cur != tree.root && cur < tree.nodes.len() && tree.nodes[cur].parent != NO_NODE {
+        if tree.nodes[cur].hidden { return false }
+        cur = tree.nodes[cur].parent
     }
-    if changed {
-        let i = nodes.len()
-        while i > 0u64 {
-            i -= 1u64
-            if nodes[i].kind == .Dir {
-                let b: u64 = 0
-                let f: u64 = 0
-                for c in nodes[i].children {
-                    b += nodes[c].bytes
-                    f += nodes[c].files
-                }
-                nodes[i].bytes = b
-                nodes[i].files = f
-            }
-        }
-    }
-    changed
+    true
 }
 
-priv fn measure_bytes(st: std.sys.CStat, len: u64, options: ScanOptions) -> u64 {
-    if options.apparent {
-        len
-    } else {
-        let blocks = std.sys.stat_blocks(st)
-        if blocks > 0 { blocks.to_u64() * 512 } else { 0 }
+pub fn reproject_tree(mut tree: Tree, options: ScanOptions) {
+    tree.apparent = options.apparent
+    tree.include_hidden = options.include_hidden
+    tree.dedup_hardlinks = options.dedup_hardlinks
+    tree.metric = options.metric
+    if !tree.measured { return }
+    let seen: Set<LinkKey> = Set.new()
+    let totals = project_node(mut tree, mut seen, tree.root, false, options)
+    tree.total_bytes = totals.0
+    tree.total_files = totals.1
+}
+
+pub fn reproject(move tree: Tree, options: ScanOptions) -> Tree {
+    reproject_tree(mut tree, options)
+    tree
+}
+
+priv fn project_node(
+    mut tree: Tree,
+    mut seen: Set<LinkKey>,
+    node_id: u64,
+    hidden_path: bool,
+    options: ScanOptions,
+) -> (u64, u64) {
+    if node_id >= tree.nodes.len() { return (0u64, 0u64) }
+    let hidden_here = hidden_path || tree.nodes[node_id].hidden
+    if !options.include_hidden && hidden_here && node_id != tree.root {
+        tree.nodes[node_id].bytes = 0
+        tree.nodes[node_id].files = 0
+        let kids = tree.nodes[node_id].children.clone()
+        for child in kids {
+            let _ = project_node(mut tree, mut seen, child, true, options)
+        }
+        return (0u64, 0u64)
     }
+    if tree.nodes[node_id].kind == .Dir {
+        let total_bytes: u64 = 0
+        let total_files: u64 = 0
+        let kids = tree.nodes[node_id].children.clone()
+        for child in kids {
+            let sub = project_node(mut tree, mut seen, child, hidden_here, options)
+            total_bytes += sub.0
+            total_files += sub.1
+        }
+        tree.nodes[node_id].bytes = total_bytes
+        tree.nodes[node_id].files = total_files
+        return (total_bytes, total_files)
+    }
+    let kind = tree.nodes[node_id].kind
+    let raw_files = tree.nodes[node_id].raw_files
+    let effective_alloc: u64 = tree.nodes[node_id].allocated
+    let effective_apparent: u64 = tree.nodes[node_id].apparent
+    if options.dedup_hardlinks && kind == .File && tree.nodes[node_id].hardlinked {
+        let key = LinkKey {
+            dev: tree.nodes[node_id].link_dev
+            ino: tree.nodes[node_id].link_ino
+            ino_hi: tree.nodes[node_id].link_ino_hi
+        }
+        let fresh = seen.insert(key)
+        if !fresh {
+            effective_alloc = 0
+            effective_apparent = 0
+        }
+    }
+    let bytes = if options.apparent { effective_apparent } else { effective_alloc }
+    tree.nodes[node_id].bytes = bytes
+    tree.nodes[node_id].files = raw_files
+    (bytes, raw_files)
 }
 
 pub fn node_path(tree: Tree, id: u64) -> Option<str> {

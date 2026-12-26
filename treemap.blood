@@ -80,7 +80,7 @@ priv fn place_children(
     if node.children.is_empty() || area.area() <= 0.0 { return }
     if node.children.len() == 1u64 {
         let child = node.children[0]
-        if tree.nodes[child].bytes == 0u64 { return }
+        if metric_value(tree, child) == 0u64 { return }
         let pad = if depth == 0 { options.padding_outer } else { options.padding }
         let rect = area.inset(pad)
         if rect.w < options.min_tile || rect.h < options.min_tile { return }
@@ -90,11 +90,14 @@ priv fn place_children(
 
     let ranked: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(node.children.len())
     for child_id in node.children {
-        let value = tree.nodes[child_id].bytes
+        let value = metric_value(tree, child_id)
         if value > 0 { ranked.push((value, child_id)) }
     }
     if ranked.is_empty() { return }
-    ranked.sort_by { a, b => b.0.cmp(a.0) }
+    ranked.sort_by { a, b =>
+        if a.0 != b.0 { b.0.cmp(a.0) }
+        else { tree.nodes[a.1].name.cmp(tree.nodes[b.1].name) }
+    }
 
     let kept = std.num.min<u64>(ranked.len(), options.max_children)
     let values: Vec<f64> = Vec.with_capacity<f64>(kept + 1u64)
