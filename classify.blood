@@ -13,6 +13,60 @@ pub enum Category {
     Other
 }
 
+pub fn Category.label(c: Category) -> str {
+    match c {
+        .Code => "Code"
+        .AgentScratch => "Agent scratch"
+        .Toolchain => "Toolchains"
+        .Synced => "Synced"
+        .Git => "Git"
+        .Media => "Media"
+        .Documents => "Documents"
+        .Cache => "Cache"
+        .Other => "Other"
+    }
+}
+
+pub fn legend_categories() -> Vec<Category> {
+    let out: Vec<Category> = []
+    out.push(.Code)
+    out.push(.AgentScratch)
+    out.push(.Toolchain)
+    out.push(.Synced)
+    out.push(.Git)
+    out.push(.Media)
+    out.push(.Documents)
+    out.push(.Cache)
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum Reclaim {
+    Regenerable
+    SyncHistory
+    PackageStore
+    BuildOutput
+    Reinstallable
+    SandboxLayers
+    Snapshots
+    Trash
+    Temporary
+}
+
+pub fn Reclaim.label(r: Reclaim) -> str {
+    match r {
+        .Regenerable => "regenerable"
+        .SyncHistory => "sync history"
+        .PackageStore => "package store"
+        .BuildOutput => "build output"
+        .Reinstallable => "reinstallable"
+        .SandboxLayers => "sandbox layers"
+        .Snapshots => "snapshots"
+        .Trash => "trash"
+        .Temporary => "temporary"
+    }
+}
+
 pub fn category_of_name(name: str) -> Option<Category> {
     let lower = std.text.lower(name)
     if lower.starts_with("onedrive - ") || lower.starts_with("dropbox (") {
@@ -81,6 +135,158 @@ pub fn category_of_name(name: str) -> Option<Category> {
         || lower == "v3-cache" || lower == "inetcache" || lower == "d3dscache"
         || lower == "dxcache" || lower == "glcache" || lower == "crashdumps" {
         return .Some(.Cache)
+    }
+    .None
+}
+
+fn has_sibling(siblings: [str], wanted: str) -> bool {
+    for name in siblings {
+        if name == wanted { return true }
+    }
+    false
+}
+
+pub fn reclaim_of(name: str, parent: Category, siblings: [str]) -> Option<Reclaim> {
+    let lower = std.text.lower(name)
+    match lower {
+        ".cache" | "cache" | "caches" | ".ccache" | ".sccache" | "_cacache"
+        | "npm-cache" | "v3-cache" | "inetcache" | "d3dscache" | "dxcache"
+        | "glcache" | "ios devicesupport" | "watchos devicesupport" => .Some(.Regenerable)
+        ".stversions" => .Some(.SyncHistory)
+        ".pnpm-store" | "pnpm" => .Some(.PackageStore)
+        "__pycache__" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache"
+        | ".next" | ".turbo" | ".parcel-cache" | "deriveddata" => .Some(.BuildOutput)
+        "logs" => if has_sibling(siblings, "Application Support") { .Some(.Temporary) } else { .None }
+        "target" => if has_sibling(siblings, "Cargo.toml") { .Some(.BuildOutput) } else { .None }
+        "node_modules" => if has_sibling(siblings, "package.json") { .Some(.Reinstallable) } else { .None }
+        "layers" => if parent is .AgentScratch { .Some(.SandboxLayers) } else { .None }
+        "snapshots" => if parent is .AgentScratch { .Some(.Snapshots) } else { .None }
+        "trash" | ".trash" | r"$recycle.bin" => .Some(.Trash)
+        "tmp" | ".tmp" | "temp" | "crashdumps" => .Some(.Temporary)
+        _ => .None
+    }
+}
+
+pub fn classify_tree(mut tree: Tree) {
+    if tree.nodes.is_empty() || tree.root >= tree.nodes.len() { return }
+    let include_hidden = tree.include_hidden
+    let root = tree.root
+    let root_siblings = visible_child_names(tree, root, include_hidden)
+    let kids = tree.nodes[root].children.clone()
+    for child in kids {
+        if tree.nodes[child].kind != .Dir {
+            tree.nodes[child].category = .Other
+            tree.nodes[child].reclaim = .None
+            continue
+        }
+        if !include_hidden && tree.nodes[child].hidden { continue }
+        let name = tree.nodes[child].name.clone()
+        let category = top_category(tree, child, include_hidden)
+        let reclaim = reclaim_of(name, .Other, root_siblings)
+        tree.nodes[child].category = category
+        tree.nodes[child].reclaim = reclaim
+        classify_children(mut tree, child, include_hidden)
+    }
+}
+
+priv fn classify_children(mut tree: Tree, dir_id: u64, include_hidden: bool) {
+    let parent_cat = tree.nodes[dir_id].category
+    let parent_rec = tree.nodes[dir_id].reclaim
+    let siblings = visible_child_names(tree, dir_id, include_hidden)
+    let kids = tree.nodes[dir_id].children.clone()
+    for child in kids {
+        if tree.nodes[child].kind != .Dir {
+            tree.nodes[child].category = parent_cat
+            tree.nodes[child].reclaim = parent_rec
+            continue
+        }
+        if !include_hidden && tree.nodes[child].hidden { continue }
+        let name = tree.nodes[child].name.clone()
+        let child_cat: Category = if category_of_name(name) is .Some(c) {
+            c
+        } else if is_git_store(tree, child) {
+            .Git
+        } else {
+            parent_cat
+        }
+        let child_rec: Option<Reclaim> = if parent_rec.is_some() {
+            parent_rec
+        } else {
+            reclaim_of(name, parent_cat, siblings)
+        }
+        tree.nodes[child].category = child_cat
+        tree.nodes[child].reclaim = child_rec
+        classify_children(mut tree, child, include_hidden)
+    }
+}
+
+priv fn top_category(tree: Tree, id: u64, include_hidden: bool) -> Category {
+    let name = tree.nodes[id].name
+    if category_of_name(name) is .Some(c) { return c }
+    if is_git_store(tree, id) { return .Git }
+    dominant_child_category(tree, id, include_hidden) ?? .Other
+}
+
+priv fn visible_child_names(tree: Tree, parent: u64, include_hidden: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for child in tree.nodes[parent].children {
+        if !include_hidden && tree.nodes[child].hidden { continue }
+        out.push(tree.nodes[child].name.clone())
+    }
+    out
+}
+
+fn has_child_named(tree: Tree, parent: u64, wanted: str, include_hidden: bool) -> bool {
+    for child in tree.nodes[parent].children {
+        if !include_hidden && tree.nodes[child].hidden { continue }
+        if tree.nodes[child].name == wanted { return true }
+    }
+    false
+}
+
+pub fn is_git_store(tree: Tree, dir_id: u64) -> bool {
+    is_git_store_in(tree, dir_id, tree.include_hidden)
+}
+
+priv fn is_git_store_in(tree: Tree, dir_id: u64, include_hidden: bool) -> bool {
+    if dir_id >= tree.nodes.len() || tree.nodes[dir_id].kind != .Dir { return false }
+    let has_objects = false
+    let has_refs = false
+    for child in tree.nodes[dir_id].children {
+        if !include_hidden && tree.nodes[child].hidden { continue }
+        if tree.nodes[child].kind != .Dir { continue }
+        let name = tree.nodes[child].name
+        if name == "objects" { has_objects = true }
+        else if name == "refs" { has_refs = true }
+        if has_objects && has_refs { break }
+    }
+    if !(has_objects && has_refs) { return false }
+    has_child_named(tree, dir_id, "HEAD", include_hidden)
+}
+
+priv fn dominant_child_category(tree: Tree, dir_id: u64, include_hidden: bool) -> Option<Category> {
+    let cur = dir_id
+    for _ in 0..3 {
+        let dirs: Vec<u64> = []
+        for child in tree.nodes[cur].children {
+            if tree.nodes[child].kind != .Dir { continue }
+            if !include_hidden && tree.nodes[child].hidden { continue }
+            dirs.push(child)
+        }
+        if dirs.is_empty() { return .None }
+        dirs.sort_by { a, b =>
+            if tree.nodes[a].bytes != tree.nodes[b].bytes {
+                tree.nodes[b].bytes.cmp(tree.nodes[a].bytes)
+            } else {
+                tree.nodes[a].name.cmp(tree.nodes[b].name)
+            }
+        }
+        for d in dirs {
+            let name = tree.nodes[d].name
+            if category_of_name(name) is .Some(c) { return .Some(c) }
+            if is_git_store(tree, d) { return .Some(.Git) }
+        }
+        cur = dirs[0]
     }
     .None
 }

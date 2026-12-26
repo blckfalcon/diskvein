@@ -1,0 +1,344 @@
+namespace diskvein
+
+priv fn add_node(mut nodes: Vec<Node>, move node: Node) -> u64 {
+    let id = nodes.len()
+    nodes.push(node)
+    id
+}
+
+priv fn add_dir(mut nodes: Vec<Node>, name: str) -> u64 {
+    add_node(mut nodes, Node {
+        name: name.clone()
+        kind: .Dir
+        bytes: 0
+        files: 0
+        children: []
+        category: .Other
+    })
+}
+
+priv fn add_file(mut nodes: Vec<Node>, name: str, bytes: u64) -> u64 {
+    add_node(mut nodes, Node {
+        name: name.clone()
+        kind: .File
+        bytes
+        files: 1
+        children: []
+        category: .Other
+    })
+}
+
+priv fn attach(mut nodes: Vec<Node>, parent: u64, child: u64) {
+    nodes[parent].children.push(child)
+}
+
+priv fn home_tree() -> Tree {
+    let nodes: Vec<Node> = []
+    let root = add_dir(mut nodes, "test_user")
+
+    let src = add_dir(mut nodes, "src")
+    attach(mut nodes, root, src)
+    let tries = add_dir(mut nodes, "tries")
+    attach(mut nodes, src, tries)
+    let day = add_dir(mut nodes, "2026-09-01")
+    attach(mut nodes, tries, day)
+    let a = add_file(mut nodes, "a", 1)
+    attach(mut nodes, day, a)
+
+    let cache = add_dir(mut nodes, ".cache")
+    attach(mut nodes, root, cache)
+    let kache = add_dir(mut nodes, "kache")
+    attach(mut nodes, cache, kache)
+    let store = add_dir(mut nodes, "store")
+    attach(mut nodes, kache, store)
+    let b = add_file(mut nodes, "b", 1)
+    attach(mut nodes, store, b)
+
+    let world = add_dir(mut nodes, "world")
+    attach(mut nodes, root, world)
+    let world_git = add_dir(mut nodes, ".git")
+    attach(mut nodes, world, world_git)
+    let world_objects = add_dir(mut nodes, "objects")
+    attach(mut nodes, world_git, world_objects)
+    let c = add_file(mut nodes, "c", 9)
+    attach(mut nodes, world_objects, c)
+    let readme = add_file(mut nodes, "README", 1)
+    attach(mut nodes, world, readme)
+
+    let rust_thing = add_dir(mut nodes, "rust-thing")
+    attach(mut nodes, root, rust_thing)
+    let manifest = add_file(mut nodes, "Cargo.toml", 1)
+    attach(mut nodes, rust_thing, manifest)
+    let rust_target = add_dir(mut nodes, "target")
+    attach(mut nodes, rust_thing, rust_target)
+    let d = add_file(mut nodes, "d", 5)
+    attach(mut nodes, rust_target, d)
+
+    let js_thing = add_dir(mut nodes, "js-thing")
+    attach(mut nodes, root, js_thing)
+    let js_target = add_dir(mut nodes, "target")
+    attach(mut nodes, js_thing, js_target)
+    let e = add_file(mut nodes, "e", 5)
+    attach(mut nodes, js_target, e)
+
+    let sandbox = add_dir(mut nodes, ".microsandbox")
+    attach(mut nodes, root, sandbox)
+    let sandbox_cache = add_dir(mut nodes, "cache")
+    attach(mut nodes, sandbox, sandbox_cache)
+    let layers = add_dir(mut nodes, "layers")
+    attach(mut nodes, sandbox_cache, layers)
+    let f = add_file(mut nodes, "f", 1)
+    attach(mut nodes, layers, f)
+    let snapshots = add_dir(mut nodes, "snapshots")
+    attach(mut nodes, sandbox, snapshots)
+    let g = add_file(mut nodes, "g", 1)
+    attach(mut nodes, snapshots, g)
+
+    let sync = add_dir(mut nodes, "Sync")
+    attach(mut nodes, root, sync)
+    let versions = add_dir(mut nodes, ".stversions")
+    attach(mut nodes, sync, versions)
+    let h = add_file(mut nodes, "h", 1)
+    attach(mut nodes, versions, h)
+
+    let mystery = add_dir(mut nodes, "mystery")
+    attach(mut nodes, root, mystery)
+    let i = add_file(mut nodes, "i", 1)
+    attach(mut nodes, mystery, i)
+
+    let monorepo = add_dir(mut nodes, "monorepo")
+    attach(mut nodes, root, monorepo)
+    let bare = add_dir(mut nodes, "git")
+    attach(mut nodes, monorepo, bare)
+    let head = add_file(mut nodes, "HEAD", 1)
+    attach(mut nodes, bare, head)
+    let refs = add_dir(mut nodes, "refs")
+    attach(mut nodes, bare, refs)
+    let bare_objects = add_dir(mut nodes, "objects")
+    attach(mut nodes, bare, bare_objects)
+    let pack = add_file(mut nodes, "pack", 50)
+    attach(mut nodes, bare_objects, pack)
+
+    Tree {
+        nodes
+        root
+        path: "/test_user"
+        total_bytes: 0
+        total_files: 0
+        unreadable: 0
+        root_ok: true
+    }
+}
+
+priv fn id_at(tree: Tree, path: str) -> u64 {
+    resolve_path(tree, path) ?? NO_NODE
+}
+
+test "a steam library on another drive is media not its temp folder" {
+    let nodes: Vec<Node> = []
+    let root = add_dir(mut nodes, "data")
+    let library = add_dir(mut nodes, "SteamLibrary")
+    attach(mut nodes, root, library)
+    let apps = add_dir(mut nodes, "steamapps")
+    attach(mut nodes, library, apps)
+    let temp = add_dir(mut nodes, "temp")
+    attach(mut nodes, apps, temp)
+    let partial = add_file(mut nodes, "partial", 1)
+    attach(mut nodes, temp, partial)
+    let common = add_dir(mut nodes, "common")
+    attach(mut nodes, apps, common)
+    let game = add_file(mut nodes, "game.pak", 1000)
+    attach(mut nodes, common, game)
+    let tree = Tree { nodes, root, path: "/data", total_bytes: 0, total_files: 0, unreadable: 0, root_ok: true }
+    classify_tree(mut tree)
+    assert tree.nodes[library].category is .Media
+    assert tree.nodes[common].category is .Media
+    assert tree.nodes[common].reclaim is .None
+}
+
+test "steam libraries and emulation are media not disposable caches" {
+    for name in ["SteamLibrary", "steamapps", "Emulation"] {
+        assert category_of_name(name) is .Some(.Media)
+        assert reclaim_of(name, .Other, []) is .None
+    }
+}
+
+test "names announce their kind and children inherit it" {
+    let tree = home_tree()
+    classify_tree(mut tree)
+    let src = id_at(tree, "/test_user/src")
+    let tries = id_at(tree, "/test_user/src/tries")
+    let day = id_at(tree, "/test_user/src/tries/2026-09-01")
+    let a = id_at(tree, "/test_user/src/tries/2026-09-01/a")
+    assert tree.nodes[src].category is .Code
+    assert tree.nodes[tries].category is .AgentScratch
+    assert tree.nodes[day].category is .AgentScratch
+    assert tree.nodes[a].category is .AgentScratch
+}
+
+test "an unknown top-level directory takes its largest known child" {
+    let tree = home_tree()
+    classify_tree(mut tree)
+    let world = id_at(tree, "/test_user/world")
+    let mystery = id_at(tree, "/test_user/mystery")
+    let monorepo = id_at(tree, "/test_user/monorepo")
+    let bare = id_at(tree, "/test_user/monorepo/git")
+    assert tree.nodes[world].category is .Git
+    assert tree.nodes[mystery].category is .Other
+    assert tree.nodes[monorepo].category is .Git
+    assert tree.nodes[bare].category is .Git
+    assert is_git_store(tree, bare)
+}
+
+test "dominant child picks the largest recognizable child and follows the largest unknown" {
+    let nodes: Vec<Node> = []
+    let root = add_dir(mut nodes, "root")
+    let outer = add_dir(mut nodes, "outer")
+    attach(mut nodes, root, outer)
+    let small = add_dir(mut nodes, "src")
+    nodes[small].bytes = 10
+    attach(mut nodes, outer, small)
+    let large = add_dir(mut nodes, "Pictures")
+    nodes[large].bytes = 100
+    attach(mut nodes, outer, large)
+
+    let deep = add_dir(mut nodes, "deep")
+    attach(mut nodes, root, deep)
+    let big = add_dir(mut nodes, "big")
+    nodes[big].bytes = 100
+    attach(mut nodes, deep, big)
+    let tiny = add_dir(mut nodes, "tiny")
+    nodes[tiny].bytes = 1
+    attach(mut nodes, deep, tiny)
+    let nested_src = add_dir(mut nodes, "src")
+    nodes[nested_src].bytes = 5
+    attach(mut nodes, big, nested_src)
+
+    let tree = Tree { nodes, root, path: "/root", total_bytes: 0, total_files: 0, unreadable: 0, root_ok: true }
+    classify_tree(mut tree)
+    assert tree.nodes[outer].category is .Media
+    assert tree.nodes[deep].category is .Code
+}
+
+test "caches are reclaimable all the way down" {
+    let tree = home_tree()
+    classify_tree(mut tree)
+    let cache = id_at(tree, "/test_user/.cache")
+    let store = id_at(tree, "/test_user/.cache/kache/store")
+    let versions = id_at(tree, "/test_user/Sync/.stversions")
+    let src = id_at(tree, "/test_user/src")
+    assert tree.nodes[cache].reclaim is .Some(.Regenerable)
+    assert tree.nodes[store].reclaim is .Some(.Regenerable)
+    assert tree.nodes[versions].reclaim is .Some(.SyncHistory)
+    assert tree.nodes[src].reclaim is .None
+}
+
+test "target is build output only beside a cargo manifest" {
+    let tree = home_tree()
+    classify_tree(mut tree)
+    let rust_target = id_at(tree, "/test_user/rust-thing/target")
+    let js_target = id_at(tree, "/test_user/js-thing/target")
+    assert tree.nodes[rust_target].reclaim is .Some(.BuildOutput)
+    assert tree.nodes[js_target].reclaim is .None
+    assert reclaim_of("target", .Code, ["Cargo.toml"]) is .Some(.BuildOutput)
+    assert reclaim_of("target", .Code, ["package.json"]) is .None
+}
+
+test "sandbox layers and snapshots are reclaimable only in sandbox state" {
+    let tree = home_tree()
+    classify_tree(mut tree)
+    let layers = id_at(tree, "/test_user/.microsandbox/cache/layers")
+    let snapshots = id_at(tree, "/test_user/.microsandbox/snapshots")
+    assert tree.nodes[layers].reclaim is .Some(_)
+    assert tree.nodes[snapshots].reclaim is .Some(.Snapshots)
+    assert reclaim_of("layers", .AgentScratch, []) is .Some(.SandboxLayers)
+    assert reclaim_of("snapshots", .Documents, []) is .None
+}
+
+test "macos developer leftovers are reclaimable and its risks are not" {
+    assert reclaim_of("DerivedData", .Toolchain, []) is .Some(.BuildOutput)
+    assert reclaim_of("iOS DeviceSupport", .Toolchain, []) is .Some(.Regenerable)
+    assert reclaim_of("Logs", .Other, ["Application Support"]) is .Some(.Temporary)
+    assert reclaim_of("logs", .Code, []) is .None
+    assert reclaim_of("Archives", .Toolchain, []) is .None
+    assert reclaim_of("Backup", .Other, []) is .None
+    assert category_of_name("Mobile Documents") is .Some(.Synced)
+    assert category_of_name("Developer") is .None
+    assert category_of_name("Xcode") is .Some(.Toolchain)
+}
+
+test "windows caches and sync folders are recognized" {
+    for (name, reason) in [
+        ("Temp", Reclaim.Temporary)
+        ("CrashDumps", Reclaim.Temporary)
+        ("npm-cache", Reclaim.Regenerable)
+        ("v3-cache", Reclaim.Regenerable)
+        ("INetCache", Reclaim.Regenerable)
+        ("D3DSCache", Reclaim.Regenerable)
+        ("DXCache", Reclaim.Regenerable)
+        ("$$Recycle.Bin", Reclaim.Trash)
+    ] {
+        assert reclaim_of(name, .Other, []) == .Some(reason)
+        assert category_of_name(name) is .Some(.Cache)
+    }
+    for name in [
+        "OneDrive - Contoso"
+        "OneDrive - Contoso Pharmaceuticals International"
+        "Dropbox (Contoso)"
+        "iCloudDrive"
+    ] {
+        assert category_of_name(name) is .Some(.Synced)
+    }
+    assert category_of_name(".nuget") is .Some(.Toolchain)
+    assert category_of_name("OneDriveSetup") is .None
+}
+
+test "package stores, reinstallable dependencies, trash and temp reasons" {
+    assert reclaim_of(".pnpm-store", .Code, []) is .Some(.PackageStore)
+    assert reclaim_of("pnpm", .Code, []) is .Some(.PackageStore)
+    assert reclaim_of("node_modules", .Code, ["package.json"]) is .Some(.Reinstallable)
+    assert reclaim_of("node_modules", .Code, ["Cargo.toml"]) is .None
+    assert reclaim_of("trash", .Other, []) is .Some(.Trash)
+    assert reclaim_of(".Trash", .Other, []) is .Some(.Trash)
+    assert reclaim_of("tmp", .Code, []) is .Some(.Temporary)
+    assert reclaim_of("__pycache__", .Code, []) is .Some(.BuildOutput)
+    assert Reclaim.SandboxLayers.label() == "sandbox layers"
+    assert Reclaim.Reinstallable.label() == "reinstallable"
+}
+
+test "the legend lists every named category once" {
+    let cats = legend_categories()
+    assert cats.len() == 8u64
+    let seen: Vec<Category> = []
+    for c in cats {
+        assert !(c is .Other)
+        assert !seen.contains(c)
+        seen.push(c)
+        assert !c.label().is_empty()
+    }
+    assert Category.Other.label() == "Other"
+    assert Category.AgentScratch.label() == "Agent scratch"
+}
+
+test "scan classifies directories and records modification time" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("dv-classify")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all(t.join("rust-thing/target")?)?
+        std.sys.write_text(t.join("rust-thing/Cargo.toml")?, "x")?
+        std.sys.write_text(t.join("rust-thing/target/out.bin")?, "123")?
+        std.sys.Fs.make_dir_all(t.join(".cache")?)?
+        std.sys.write_text(t.join(".cache/entry")?, "12")?
+        let tree = scan(t.path(), ScanOptions.defaults())
+        assert tree.root_ok
+        let target = resolve_path(tree, t.join("rust-thing/target")?) ?? NO_NODE
+        let cache = resolve_path(tree, t.join(".cache")?) ?? NO_NODE
+        let entry = resolve_path(tree, t.join(".cache/entry")?) ?? NO_NODE
+        assert target != NO_NODE && cache != NO_NODE && entry != NO_NODE
+        assert tree.nodes[target].reclaim is .Some(.BuildOutput)
+        assert tree.nodes[cache].reclaim is .Some(.Regenerable)
+        assert tree.nodes[entry].category is .Cache
+        assert tree.nodes[entry].reclaim is .Some(.Regenerable)
+        assert tree.nodes[entry].modified > 0
+    }
+}

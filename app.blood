@@ -33,6 +33,7 @@ pub enum Msg {
     LocationPath { value: str }
     SubmitLocation
     PickVolume { index: u64 }
+    ToggleAge
 }
 
 @derive(Copy, Eq, Show)
@@ -74,6 +75,8 @@ pub struct State {
     pub volumes: Vec<Volume> = []
     pub volume_highlight: u64 = 0
     pub scanning: bool = false
+    pub age_mode: bool = false
+    pub now_sec: i64 = 0
 }
 
 pub fn default_location() -> str needs { std.sys.Env } {
@@ -112,12 +115,16 @@ pub fn details_text(tree: Tree, node: u64) -> str {
         let pct: f64 = if tree.total_files > 0 {
             n.files.to_f64() * 100.0 / tree.total_files.to_f64()
         } else { 0.0 }
-        return "${n.name}  |  $path  |  ${human_count(n.files)} files  |  ${human_bytes(n.bytes)}  |  ${std.text.fmt_f64_fixed(pct, 1)}% of root"
+        let out = "${n.name}  |  $path  |  ${human_count(n.files)} files  |  ${human_bytes(n.bytes)}  |  ${std.text.fmt_f64_fixed(pct, 1)}% of root"
+        if n.reclaim is .Some(r) { out.push("  |  reclaimable: ${r.label()}") }
+        return out
     }
     let pct: f64 = if tree.total_bytes > 0 {
         n.bytes.to_f64() * 100.0 / tree.total_bytes.to_f64()
     } else { 0.0 }
-    "${n.name}  |  $path  |  ${human_bytes(n.bytes)}  |  ${human_count(n.files)} files  |  ${std.text.fmt_f64_fixed(pct, 1)}% of root"
+    let out = "${n.name}  |  $path  |  ${human_bytes(n.bytes)}  |  ${human_count(n.files)} files  |  ${std.text.fmt_f64_fixed(pct, 1)}% of root"
+    if n.reclaim is .Some(r) { out.push("  |  reclaimable: ${r.label()}") }
+    out
 }
 
 pub fn draw(s: State, mut v: ui.View<Msg>) {
@@ -129,7 +136,8 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     let vw = v.width()
     let vh = v.height()
     let options_h: f32 = if vh >= 220.0 { 30.0 } else { 0.0 }
-    let used_h = bar_h + options_h + crumb_h + footer_h + help_h
+    let legend_h: f32 = if vh >= 240.0 { 22.0 } else { 0.0 }
+    let used_h = bar_h + options_h + legend_h + crumb_h + footer_h + help_h
     let mosaic_h = if vh > used_h { vh - used_h } else { 0.0 }
     let panel_w: f32 = if s.review.is_closed() { 0.0 } else { 300.0 }
     let location_w: f32 = if s.location_open { 340.0 } else { 0.0 }
@@ -144,6 +152,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     let track_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(70, 74, 82, 0.7)) })
     let crumb_st = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.xy(14.0, 3.0) })
     let options_st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(14.0, 2.0) })
+    let legend_st = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.xy(14.0, 1.0) })
     let footer_st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(14.0, 8.0) })
     let panel_st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.all(12.0) })
     let title_st = v.style(ui.Style {
@@ -185,7 +194,11 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 draw_option_button(mut v, "opt_hidden", if opts.include_hidden { "Hidden: shown" } else { "Hidden: hidden" }, opts.include_hidden, Msg.ToggleHidden, t)
                 draw_option_button(mut v, "opt_hardlinks", if opts.dedup_hardlinks { "Links: deduped" } else { "Links: all" }, opts.dedup_hardlinks, Msg.ToggleHardlinks, t)
                 draw_option_button(mut v, "opt_metric", if opts.metric is .Files { "Metric: Files" } else { "Metric: Bytes" }, opts.metric is .Files, Msg.ToggleMetric, t)
+                draw_option_button(mut v, "opt_age", if s.age_mode { "Color: Age" } else { "Color: Kind" }, s.age_mode, Msg.ToggleAge, t)
             }
+        }
+        if legend_h > 0.0 {
+            draw_legend(mut v, s, t, legend_h, legend_st)
         }
         v.row("crumbs", ui.Box { h: .Fixed(crumb_h), style: crumb_st, align: .Center, gap: 4.0 }) { mut v =>
             draw_location_button(mut v, s.location_open)
@@ -205,7 +218,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             v.col("help", ui.Box { h: .Fixed(help_h), style: footer_st, gap: 2.0 }) { mut v =>
                 v.text("help_keys", "? toggle help   q / Cmd+Q / Ctrl+Q quit   Esc / Backspace up   Home scan root", muted_st)
                 v.text("help_nav", "Arrows select tiles   Click to zoom/select   Enter open/confirm   v location", muted_st)
-                v.text("help_mark", "Space marks   c review   r rescan   d apparent   i hidden   h links   m metric", muted_st)
+                v.text("help_mark", "Space marks   c review   r rescan   d apparent   i hidden   h links   m metric   a age", muted_st)
             }
         }
         v.row("main", ui.Box { h: .Fixed(mosaic_h) }) { mut v =>
@@ -213,18 +226,49 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 draw_location_panel(mut v, s, location_w, mosaic_h, panel_st, t)
             }
             v.stack("mosaic", ui.Box { w: .Fixed(mosaic_w), h: .Fixed(mosaic_h), style: mosaic_st }) { mut v =>
+                let has_marks = !s.marks.is_empty()
+                let hatch_lines: Vec<(f32, f32, f32, f32)> = []
                 for tile in tiles {
                     let fill = if tile.others {
                         ui.Color.srgb(46, 49, 56, 1.0)
                     } else {
-                        tile_fill(s.tree.nodes[tile.node].category, tile.depth, t.bg)
+                        let n = s.tree.nodes[tile.node]
+                        if s.age_mode {
+                            if tile_age_bucket(n.modified, s.now_sec) is .Some(bucket) {
+                                age_fill(bucket, tile.depth, t.bg)
+                            } else {
+                                category_fill(n.category, tile.depth, t.bg)
+                            }
+                        } else {
+                            category_fill(n.category, tile.depth, t.bg)
+                        }
                     }
                     let _ = v.paint_rect(ui.PaintRect {
                         at: ui.Rect.new(tile.rect.x, tile.rect.y, tile.rect.w, tile.rect.h)
                         fill
                     })
+                    if !tile.others {
+                        let n = s.tree.nodes[tile.node]
+                        if !s.age_mode && tile.depth == 0 {
+                            let strip_h = std.f32.min(2.0, tile.rect.h)
+                            if strip_h > 0.0 {
+                                let _ = v.paint_rect(ui.PaintRect {
+                                    at: ui.Rect.new(tile.rect.x, tile.rect.y, tile.rect.w, strip_h)
+                                    fill: category_accent(n.category)
+                                })
+                            }
+                        }
+                        if n.reclaim.is_some() {
+                            let skip = if has_marks {
+                                let path = node_path(s.tree, tile.node) ?? ""
+                                is_marked(s.marks, path) || is_covered(s.marks, path)
+                            } else { false }
+                            if !skip {
+                                for seg in hatch_segments_for(tile.rect) { hatch_lines.push(seg) }
+                            }
+                        }
+                    }
                 }
-                let has_marks = !s.marks.is_empty()
                 for tile in tiles {
                     if tile.others { continue }
                     if has_marks {
@@ -315,6 +359,22 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                         })
                     }
                 }
+                if !hatch_lines.is_empty() && mosaic_w > 0.0 && mosaic_h > 0.0 {
+                    let total = std.num.min<u64>(hatch_lines.len(), 1200u64)
+                    let start = 0u64
+                    let canvas_i = 0u64
+                    while start < total {
+                        let end = std.num.min<u64>(start + 200u64, total)
+                        let part = hatch_lines.slice(start, end)
+                        let key = "hatch_${canvas_i}"
+                        v.canvas_static(key, ui.Size { w: mosaic_w, h: mosaic_h }, |mut c| {
+                            paint_hatch_lines(mut c, part, hatch_color())
+                        })
+                        v.decorative()
+                        start = end
+                        canvas_i += 1u64
+                    }
+                }
             }
             let hit_tiles = tiles.clone()
             let current_hover = s.hover
@@ -365,6 +425,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         v.key(.Char { ch: 105u32 }, ui.Mods {}, Msg.ToggleHidden)
         v.key(.Char { ch: 104u32 }, ui.Mods {}, Msg.ToggleHardlinks)
         v.key(.Char { ch: 109u32 }, ui.Mods {}, Msg.ToggleMetric)
+        v.key(.Char { ch: 97u32 }, ui.Mods {}, Msg.ToggleAge)
         v.key(.Char { ch: 118u32 }, ui.Mods {}, Msg.OpenLocation)
         v.key(.Char { ch: 108u32 }, ui.Mods {}, Msg.OpenLocation)
         v.key(.Char { ch: 111u32 }, ui.Mods { cmd: true }, Msg.OpenLocation)
@@ -988,9 +1049,27 @@ priv fn toggle_hardlinks(mut s: State) {
 }
 
 priv fn toggle_metric(mut s: State) {
+    s.age_mode = false
     let opts = current_scan_options(s)
     opts.metric = opts.metric.toggled()
     apply_options(mut s, opts, if opts.metric is .Files { "ranking by files" } else { "ranking by bytes" })
+}
+
+priv fn toggle_age(mut s: State) {
+    if s.age_mode {
+        s.age_mode = false
+        s.notice = "category colours"
+        return
+    }
+    let opts = current_scan_options(s)
+    if opts.metric is .Files {
+        opts.metric = .Bytes
+        s.age_mode = true
+        apply_options(mut s, opts, "age colours")
+    } else {
+        s.age_mode = true
+        s.notice = "age colours"
+    }
 }
 
 priv fn rescan_state(mut s: State) needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks, SpaceStatvfs } {
@@ -1138,7 +1217,8 @@ priv fn step_review(mut s: State, move msg: Msg) -> bool needs { std.sys.Fs, std
     }
 }
 
-pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, SpaceStatvfs } {
+pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, SpaceStatvfs, std.sys.Clock } {
+    s.now_sec = std.time.wall_ns() / 1_000_000_000
     if s.scanning {
         match move msg {
             .RunScan => {
@@ -1296,6 +1376,9 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         .ToggleMetric => {
             if s.review.is_closed() { toggle_metric(mut s) }
         }
+        .ToggleAge => {
+            if s.review.is_closed() { toggle_age(mut s) }
+        }
         .OpenLocation => {
             if s.review.is_closed() { show_location_picker(mut s) }
         }
@@ -1306,8 +1389,9 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
     }
 }
 
-pub fn run(move path: str, move tree: Tree) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, SpaceStatvfs } {
+pub fn run(move path: str, move tree: Tree) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, SpaceStatvfs, std.sys.Clock } {
     let vr = tree.root
+    let now_sec = std.time.wall_ns() / 1_000_000_000
     let options = ScanOptions {
         apparent: tree.apparent
         one_filesystem: true
@@ -1317,48 +1401,73 @@ pub fn run(move path: str, move tree: Tree) -> u8 needs { ui.WindowHost, std.sys
     }
     let space = space_info(path)
     let free_bytes: Option<u64> = if space is .Some(s) { .Some(s.available) } else { .None }
-    ui.app.run("diskvein", 1180.0, 760.0, State { path, tree, view_root: vr, space, free_bytes, options }, draw,
+    ui.app.run("diskvein", 1180.0, 760.0, State { path, tree, view_root: vr, space, free_bytes, options, now_sec }, draw,
         |mut st: State, move msg: Msg, mut cmds: ui.Cmds<Msg>| {
             on(mut st, move msg, mut cmds)
         })
 }
 
-priv fn category_hue(cat: Category) -> (f64, f64) {
-    match cat {
-        .Code => (0.605, 1.0)
-        .AgentScratch => (0.065, 1.0)
-        .Toolchain => (0.415, 1.0)
-        .Synced => (0.535, 1.0)
-        .Git => (0.955, 1.0)
-        .Media => (0.745, 1.0)
-        .Cache => (0.125, 0.95)
-        .Documents => (0.6, 0.18)
-        .Other => (0.6, 0.08)
+pub fn hatch_segments_for(rect: Rect) -> Vec<(f32, f32, f32, f32)> {
+    let out: Vec<(f32, f32, f32, f32)> = []
+    if rect.w <= 0.0 || rect.h <= 0.0 { return out }
+    let spacing: f32 = 6.0
+    let x0 = rect.x
+    let x1 = rect.right()
+    let y0 = rect.y
+    let y1 = rect.bottom()
+    let count = ((rect.w + rect.h) / spacing).to_u64() + 2u64
+    for i in 0..count {
+        let c = x0 - y1 + i.to_f32() * spacing
+        let ya = std.f32.max(y0, x0 - c)
+        let yb = std.f32.min(y1, x1 - c)
+        if yb > ya {
+            out.push((ya + c, ya, yb + c, yb))
+        }
+    }
+    out
+}
+
+priv fn paint_hatch_lines(mut c: ui.canvas.Ctx, segs: Vec<(f32, f32, f32, f32)>, ink: ui.Color) {
+    let st = ui.canvas.StrokeStyle { width: 1.0, ink, caps: ui.CAP_ROUND }
+    for seg in segs {
+        c.line(ui.canvas.Pt.new(seg.0, seg.1), ui.canvas.Pt.new(seg.2, seg.3), st)
     }
 }
 
-priv fn tile_fill(cat: Category, depth: u32, bg: ui.Color) -> ui.Color {
-    let (h, chroma) = category_hue(cat)
-    let step: f64 = if depth > 4 { 4.0 } else { depth.to_f64() }
-    let sat = 0.26 * chroma
-    let light = 0.215 + step * 0.028
-    let (r, g, b) = hsl_rgb(h, sat, light)
-    ui.Color.mix_srgb(ui.Color.srgb(r, g, b, 1.0), bg, 0.12)
-}
-
-priv fn hsl_rgb(h: f64, s: f64, l: f64) -> (u8, u8, u8) {
-    let c = (1.0 - std.f64.abs(2.0 * l - 1.0)) * s
-    let hp = h * 6.0
-    let x = c * (1.0 - std.f64.abs(hp - 2.0 * std.f64.floor(hp / 2.0) - 1.0))
-    let m = l - c / 2.0
-    let (r1, g1, b1): (f64, f64, f64) = if hp < 1.0 { (c, x, 0.0) }
-        else if hp < 2.0 { (x, c, 0.0) }
-        else if hp < 3.0 { (0.0, c, x) }
-        else if hp < 4.0 { (0.0, x, c) }
-        else if hp < 5.0 { (x, 0.0, c) }
-        else { (c, 0.0, x) }
-    let r = std.f64.round((r1 + m) * 255.0).to_u8()
-    let g = std.f64.round((g1 + m) * 255.0).to_u8()
-    let b = std.f64.round((b1 + m) * 255.0).to_u8()
-    (r, g, b)
+priv fn draw_legend(mut v: ui.View<Msg>, s: State, t: ui.Theme, h: f32, legend_st: ui.StyleId) {
+    let label_st = v.style(ui.Style {
+        color: .Some(t.muted)
+        font: ui.Font.sized(10.5, ui.FACE_REGULAR)
+    })
+    v.row("legend", ui.Box { h: .Fixed(h), style: legend_st, align: .Center, gap: 10.0 }) { mut v =>
+        if s.age_mode {
+            for i in 0..5u64 {
+                let key = "legend_age_${i}"
+                let sw = v.style(ui.Style { bg: .Some(age_accent(i)) })
+                v.row(key, ui.Box { w: .Hug, h: .Fixed(18.0), align: .Center, gap: 4.0 }) { mut v =>
+                    v.rect("swatch", ui.Box { w: .Fixed(9.0), h: .Fixed(9.0), style: sw })
+                    v.text("label", age_label(i), label_st)
+                }
+            }
+        } else {
+            let cats = legend_categories()
+            for i in 0..cats.len() {
+                let key = "legend_cat_${i}"
+                let sw = v.style(ui.Style { bg: .Some(category_accent(cats[i])) })
+                v.row(key, ui.Box { w: .Hug, h: .Fixed(18.0), align: .Center, gap: 4.0 }) { mut v =>
+                    v.rect("swatch", ui.Box { w: .Fixed(9.0), h: .Fixed(9.0), style: sw })
+                    v.text("label", cats[i].label(), label_st)
+                }
+            }
+        }
+        v.row("legend_reclaim", ui.Box { w: .Hug, h: .Fixed(18.0), align: .Center, gap: 4.0 }) { mut v =>
+            v.canvas_static("swatch", ui.Size { w: 9.0, h: 9.0 }, |mut c| {
+                let st = ui.canvas.StrokeStyle { width: 1.0, ink: hatch_color(), caps: ui.CAP_ROUND }
+                c.line(ui.canvas.Pt.new(0.0, 4.0), ui.canvas.Pt.new(5.0, 9.0), st)
+                c.line(ui.canvas.Pt.new(4.0, 0.0), ui.canvas.Pt.new(9.0, 5.0), st)
+            })
+            v.decorative()
+            v.text("label", "Reclaimable", label_st)
+        }
+    }
 }

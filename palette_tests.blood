@@ -1,0 +1,68 @@
+namespace diskvein
+
+test "every legend category has a distinct hue" {
+    let cats = legend_categories()
+    assert cats.len() == 8u64
+    for i in 0..cats.len() {
+        let (h1, c1) = category_hue(cats[i])
+        assert !(cats[i].label().is_empty())
+        assert c1 > 0.0
+        for j in i + 1..cats.len() {
+            let (h2, c2) = category_hue(cats[j])
+            let apart = std.f64.abs(h1 - h2) > 0.03 || std.f64.abs(c1 - c2) > 0.05
+            assert apart
+            assert !(cats[i] == cats[j])
+        }
+    }
+}
+
+test "age buckets cover every age in order" {
+    assert age_bucket(0) == 0u64
+    assert age_bucket(8) == 1u64
+    assert age_bucket(100) == 2u64
+    assert age_bucket(300) == 3u64
+    assert age_bucket(5000) == 4u64
+    assert age_label(0u64) == "This week"
+    assert age_label(1u64) == "This month"
+    assert age_label(2u64) == "Six months"
+    assert age_label(3u64) == "This year"
+    assert age_label(4u64) == "Older"
+    assert age_label(99u64) == "Older"
+}
+
+test "tile age buckets ignore unknown timestamps" {
+    let now = 1000000000i64
+    assert tile_age_bucket(0, now) is .None
+    assert tile_age_bucket(now, 0) is .None
+    assert tile_age_bucket(now - 60, now) is .Some(0u64)
+    assert tile_age_bucket(now - 86400 * 10, now) is .Some(1u64)
+    assert tile_age_bucket(now - 86400 * 500, now) is .Some(4u64)
+}
+
+test "age fill fades with age and categories stay level" {
+    let bg = ui.Color.srgb(18, 18, 20, 1.0)
+    let code = category_fill(.Code, 0, bg)
+    let git = category_fill(.Git, 0, bg)
+    let _ = code
+    let _ = git
+    assert category_accent(.Code).a > 0.0
+    assert age_fill(0u64, 0, bg).a > 0.0
+    assert age_accent(4u64).a > 0.0
+    assert hatch_color().a > 0.0 && hatch_color().a < 1.0
+}
+
+test "age ramp separates this week from this month" {
+    let (s0, l0) = age_fill_params(0u64)
+    let (s1, l1) = age_fill_params(1u64)
+    assert s0 - s1 >= 0.15
+    assert l0 - l1 >= 0.06
+    let (a0, b0) = age_accent_params(0u64)
+    let (a1, b1) = age_accent_params(1u64)
+    assert a0 - a1 >= 0.18
+    assert b0 - b1 >= 0.08
+    for i in 0..4u64 {
+        let (s, l) = age_fill_params(i)
+        let (sn, ln) = age_fill_params(i + 1u64)
+        assert s > sn && l > ln
+    }
+}

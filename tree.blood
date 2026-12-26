@@ -31,6 +31,8 @@ pub struct Node {
     pub link_dev: u64 = 0
     pub link_ino: u64 = 0
     pub link_ino_hi: u64 = 0
+    pub reclaim: Option<Reclaim> = .None
+    pub modified: i64 = 0
 }
 
 pub struct Tree {
@@ -78,6 +80,7 @@ priv struct DirChild {
     name: str
     category: Category
     hidden: bool
+    modified: i64
 }
 
 @derive(Copy, Eq, Ord, Hash)
@@ -113,22 +116,27 @@ pub fn scan(path: str, options: ScanOptions) -> Tree
         }
     }
     let root_dev = root_meta.dev
+    let root_modified = timestamp_secs(root_meta.modified.ns)
     let opened = try { std.sys.Fs.open(path, .Read)? } catch {
-        std.sys.IoError { .. } => return scan_fs(path, root_dev, options)
+        std.sys.IoError { .. } => return scan_fs(path, root_dev, root_modified, options)
     }
     let native = std.sys.Fs.native_fd(opened) is .Some(_)
     if !native {
         let _ = try { std.sys.Fs.close(move opened)?; true } catch {
             std.sys.IoError { .. } => false
         }
-        return scan_fs(path, root_dev, options)
+        return scan_fs(path, root_dev, root_modified, options)
     }
     let raw = std.os.into_raw(move opened)
     let dir = std.os.DirFd.from_raw(raw)
     defer std.os.DirFd.close_quiet(move dir)
-    let part = new_dir_part(path, .Other)
+    let part = new_dir_part(path, .Other, root_modified)
     scan_dir_into(std.os.DirFd.borrow_dir(dir), mut part, root_dev, options)
     finish_host_tree(path, move part, options)
+}
+
+priv fn timestamp_secs(ns: i64) -> i64 {
+    if ns <= 0 { 0 } else { ns / 1_000_000_000 }
 }
 
 priv fn finish_host_tree(path: str, move part: ScanPart, options: ScanOptions) -> Tree {
@@ -157,7 +165,7 @@ priv struct FsCtx {
     unreadable: u64
 }
 
-priv fn scan_fs(path: str, root_dev: u64, options: ScanOptions) -> Tree
+priv fn scan_fs(path: str, root_dev: u64, root_modified: i64, options: ScanOptions) -> Tree
     needs { std.sys.Fs } {
     let ctx = FsCtx {
         nodes: []
@@ -172,6 +180,7 @@ priv fn scan_fs(path: str, root_dev: u64, options: ScanOptions) -> Tree
         category: .Other
         parent: NO_NODE
         measured: true
+        modified: root_modified
     })
     let totals = scan_fs_dir(mut ctx, 0u64, path, root_dev, options)
     let nodes = ctx.nodes
@@ -235,6 +244,7 @@ priv fn scan_fs_dir(
                 parent: dir_id
                 hidden
                 measured: true
+                modified: timestamp_secs(meta.modified.ns)
             })
             ctx.nodes[dir_id].children.push(child_id)
             let sub = scan_fs_dir(mut ctx, child_id, child_path, root_dev, options)
@@ -279,6 +289,7 @@ priv fn scan_fs_dir(
             link_dev: if hardlinked { meta.dev } else { 0u64 }
             link_ino: if hardlinked { meta.inode } else { 0u64 }
             link_ino_hi: if hardlinked { meta.inode_hi } else { 0u64 }
+            modified: timestamp_secs(meta.modified.ns)
         })
         ctx.nodes[dir_id].children.push(child_id)
         total_alloc += alloc
@@ -291,7 +302,7 @@ priv fn scan_fs_dir(
     (total_alloc, total_apparent, total_files)
 }
 
-priv fn new_dir_part(name: str, category: Category) -> ScanPart {
+priv fn new_dir_part(name: str, category: Category, modified: i64) -> ScanPart {
     let nodes: Vec<Node> = []
     nodes.push(Node {
         name: name.clone()
@@ -302,6 +313,7 @@ priv fn new_dir_part(name: str, category: Category) -> ScanPart {
         category
         parent: NO_NODE
         measured: true
+        modified
     })
     ScanPart { nodes, unreadable: 0 }
 }
@@ -312,7 +324,7 @@ priv fn scan_child_part(
     root_dev: u64,
     options: ScanOptions,
 ) -> ScanPart needs { std.os.Libc, std.tasks.Tasks } {
-    let part = new_dir_part(child.name, child.category)
+    let part = new_dir_part(child.name, child.category, child.modified)
     part.nodes[0].hidden = child.hidden
     let dir = try { std.os.BorrowedDirFd.open_dir_at_nofollow(parent, child.name)? } catch {
         std.os.Errno { .. } => {
@@ -363,7 +375,7 @@ priv fn scan_dir_into(
         if meta.kind == .Dir {
             if options.one_filesystem && meta.dev != root_dev { continue }
             let category = category_of_name(name) ?? parent_category
-            dirs.push(DirChild { name: name.clone(), category, hidden })
+            dirs.push(DirChild { name: name.clone(), category, hidden, modified: timestamp_secs(meta.modified.ns) })
             continue
         }
         let alloc: u64 = 0
@@ -400,6 +412,7 @@ priv fn scan_dir_into(
             link_dev: if hardlinked { meta.dev } else { 0u64 }
             link_ino: if hardlinked { meta.inode } else { 0u64 }
             link_ino_hi: if hardlinked { meta.inode_hi } else { 0u64 }
+            modified: timestamp_secs(meta.modified.ns)
         })
         part.nodes[0].children.push(child_id)
     }
@@ -444,6 +457,8 @@ priv fn merge_part(mut parent: ScanPart, move child: ScanPart) {
             link_dev: cn.link_dev
             link_ino: cn.link_ino
             link_ino_hi: cn.link_ino_hi
+            reclaim: cn.reclaim
+            modified: cn.modified
         })
     }
     parent.nodes[0].children.push(offset)
@@ -480,6 +495,7 @@ pub fn reproject_tree(mut tree: Tree, options: ScanOptions) {
     let totals = project_node(mut tree, mut seen, tree.root, false, options)
     tree.total_bytes = totals.0
     tree.total_files = totals.1
+    classify_tree(mut tree)
 }
 
 pub fn reproject(move tree: Tree, options: ScanOptions) -> Tree {

@@ -1,0 +1,108 @@
+namespace diskvein
+
+pub const AGE_LIMITS: [i64; 5] = [7, 30, 182, 365, 9223372036854775807]
+
+pub fn category_hue(cat: Category) -> (f64, f64) {
+    match cat {
+        .Code => (0.605, 1.0)
+        .AgentScratch => (0.065, 1.0)
+        .Toolchain => (0.415, 1.0)
+        .Synced => (0.535, 1.0)
+        .Git => (0.955, 1.0)
+        .Media => (0.745, 1.0)
+        .Cache => (0.125, 0.95)
+        .Documents => (0.6, 0.18)
+        .Other => (0.6, 0.08)
+    }
+}
+
+pub fn category_fill(cat: Category, depth: u32, bg: ui.Color) -> ui.Color {
+    let (h, chroma) = category_hue(cat)
+    let step: f64 = if depth > 4 { 4.0 } else { depth.to_f64() }
+    let sat = 0.26 * chroma
+    let light = 0.215 + step * 0.028
+    ui.Color.mix_srgb(hsl_rgb(h, sat, light), bg, 0.12)
+}
+
+pub fn category_accent(cat: Category) -> ui.Color {
+    let (h, chroma) = category_hue(cat)
+    hsl_rgb(h, 0.42 * chroma, 0.52)
+}
+
+pub fn age_bucket(days: i64) -> u64 {
+    for i in 0..AGE_LIMITS.len() {
+        if days <= AGE_LIMITS[i] { return i }
+    }
+    4u64
+}
+
+pub fn age_label(bucket: u64) -> str {
+    match bucket {
+        0u64 => "This week"
+        1u64 => "This month"
+        2u64 => "Six months"
+        3u64 => "This year"
+        _ => "Older"
+    }
+}
+
+priv fn age_fill_params(bucket: u64) -> (f64, f64) {
+    match bucket {
+        0u64 => (0.46, 0.35)
+        1u64 => (0.27, 0.26)
+        2u64 => (0.19, 0.235)
+        3u64 => (0.11, 0.215)
+        _ => (0.03, 0.19)
+    }
+}
+
+priv fn age_accent_params(bucket: u64) -> (f64, f64) {
+    match bucket {
+        0u64 => (0.60, 0.58)
+        1u64 => (0.36, 0.46)
+        2u64 => (0.24, 0.40)
+        3u64 => (0.14, 0.35)
+        _ => (0.04, 0.30)
+    }
+}
+
+pub fn age_fill(bucket: u64, depth: u32, bg: ui.Color) -> ui.Color {
+    let b = std.num.min<u64>(bucket, 4u64)
+    let (sat, base_light) = age_fill_params(b)
+    let step: f64 = if depth > 4 { 4.0 } else { depth.to_f64() }
+    let light = base_light + step * 0.028
+    ui.Color.mix_srgb(hsl_rgb(0.0, sat, light), bg, 0.1)
+}
+
+pub fn age_accent(bucket: u64) -> ui.Color {
+    let b = std.num.min<u64>(bucket, 4u64)
+    let (sat, light) = age_accent_params(b)
+    hsl_rgb(0.0, sat, light)
+}
+
+pub fn hatch_color() -> ui.Color {
+    ui.Color.srgb(244, 244, 245, 0.16)
+}
+
+pub fn tile_age_bucket(modified: i64, now_sec: i64) -> Option<u64> {
+    if modified <= 0 || now_sec <= 0 { return .None }
+    let days = (now_sec - modified) / 86400
+    .Some(age_bucket(days))
+}
+
+priv fn hsl_rgb(h: f64, s: f64, l: f64) -> ui.Color {
+    let c = (1.0 - std.f64.abs(2.0 * l - 1.0)) * s
+    let hp = h * 6.0
+    let x = c * (1.0 - std.f64.abs(hp - 2.0 * std.f64.floor(hp / 2.0) - 1.0))
+    let m = l - c / 2.0
+    let (r1, g1, b1): (f64, f64, f64) = if hp < 1.0 { (c, x, 0.0) }
+        else if hp < 2.0 { (x, c, 0.0) }
+        else if hp < 3.0 { (0.0, c, x) }
+        else if hp < 4.0 { (0.0, x, c) }
+        else if hp < 5.0 { (x, 0.0, c) }
+        else { (c, 0.0, x) }
+    let r = std.f64.round((r1 + m) * 255.0).to_u8()
+    let g = std.f64.round((g1 + m) * 255.0).to_u8()
+    let b = std.f64.round((b1 + m) * 255.0).to_u8()
+    ui.Color.srgb(r, g, b, 1.0)
+}

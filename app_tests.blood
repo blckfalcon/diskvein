@@ -64,7 +64,7 @@ priv fn nested_state() -> State {
     }
 }
 
-priv fn scene_on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, SpaceStatvfs } {
+priv fn scene_on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, SpaceStatvfs, std.sys.Clock } {
     on(mut s, move msg, mut cmds)
     cmds
 }
@@ -89,7 +89,7 @@ priv fn tile_center(w: ui.Scene<Msg>, s: State, node: u64) -> (f32, f32) {
     (stack.x, stack.y)
 }
 
-priv fn click_at(mut s: State, mut w: ui.Scene<Msg>, x: f32, y: f32, mut sh: ui.FakeShell, text: ui.OutlineText) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, SpaceStatvfs } {
+priv fn click_at(mut s: State, mut w: ui.Scene<Msg>, x: f32, y: f32, mut sh: ui.FakeShell, text: ui.OutlineText) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, SpaceStatvfs, std.sys.Clock } {
     w.input_with(mut s, ui.Input.Move { x, y }, draw, scene_on)
     w.input_with(mut s, ui.Input.Down { x, y }, draw, scene_on)
     w.input_with(mut s, ui.Input.Up { x, y }, draw, scene_on)
@@ -807,5 +807,98 @@ test "permanent removal needs confirmation, removes only marks, and re-measures 
         assert resolve_path(s.tree, keep) is .Some(_)
         assert s.marks.is_empty()
         assert s.last_removed == 1u64
+    }
+}
+
+test "hatch segments are diagonal and clipped to the tile" {
+    let rect = Rect { x: 10.0, y: 20.0, w: 60.0, h: 30.0 }
+    let segs = hatch_segments_for(rect)
+    assert !segs.is_empty()
+    for seg in segs {
+        assert seg.0 >= rect.x - 0.01 && seg.2 <= rect.right() + 0.01
+        assert seg.1 >= rect.y - 0.01 && seg.3 <= rect.bottom() + 0.01
+        assert seg.2 > seg.0 && seg.3 > seg.1
+        assert std.f32.abs((seg.2 - seg.0) - (seg.3 - seg.1)) < 0.01
+    }
+    let empty: Vec<(f32, f32, f32, f32)> = hatch_segments_for(Rect { x: 0.0, y: 0.0, w: 0.0, h: 10.0 })
+    assert empty.is_empty()
+}
+
+test "legend lists each category once and switches to age buckets" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
+        let s = nested_state()
+        let w = ui.Scene.open<Msg>(128, 1100.0, 600.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let cats = legend_categories()
+        for i in 0..cats.len() {
+            let id = ui.key("root").child("legend").child("legend_cat_${i}")
+            let spoken = w.a11y.speak(id.child("label"))
+            assert spoken.contains(cats[i].label())
+        }
+        // 4 tile fills + 2 top-level accent strips.
+        assert w.slab.v.decl.paints.len() == 6u64
+
+        let aged = nested_state()
+        aged.age_mode = true
+        aged.now_sec = 1000000000i64
+        let wa = ui.Scene.open<Msg>(128, 1100.0, 600.0)
+        wa.prefer(.Instant)
+        let _ = wa.step_with(aged, mut sh, ui.OutlineText {}, draw)
+        for i in 0..5u64 {
+            let id = ui.key("root").child("legend").child("legend_age_${i}")
+            assert wa.a11y.speak(id.child("label")).contains(age_label(i))
+        }
+        // Age mode drops the category accent strips.
+        assert wa.slab.v.decl.paints.len() == 4u64
+    }
+}
+
+test "age mode keeps byte ranking and fades with modification time" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
+        let s = nested_state()
+        let w = ui.Scene.open<Msg>(128, 1100.0, 600.0)
+        w.prefer(.Instant)
+        let st = s
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, draw)
+        ui.dispatch_with(mut w, mut st, Msg.ToggleMetric, draw, scene_on)
+        assert st.options.metric is .Files
+        ui.dispatch_with(mut w, mut st, Msg.ToggleAge, draw, scene_on)
+        assert st.age_mode
+        assert st.options.metric is .Bytes
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, draw)
+        assert w.slab.v.decl.paints.len() == 4u64
+        ui.dispatch_with(mut w, mut st, Msg.ToggleAge, draw, scene_on)
+        assert !st.age_mode
+        ui.dispatch_with(mut w, mut st, Msg.ToggleMetric, draw, scene_on)
+        assert st.options.metric is .Files
+    }
+}
+
+test "reclaimable tiles draw a hatch canvas" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
+        let s = nested_state()
+        let n = s.tree.nodes
+        n[1].reclaim = .Some(.BuildOutput)
+        let t = Tree {
+            nodes: n
+            root: s.tree.root
+            path: s.tree.path.clone()
+            total_bytes: s.tree.total_bytes
+            total_files: s.tree.total_files
+            unreadable: 0
+            root_ok: true
+        }
+        let reclaimed = State { path: s.path.clone(), tree: t, view_root: 0 }
+        let w = ui.Scene.open<Msg>(128, 1100.0, 600.0)
+        w.prefer(.Instant)
+        let _ = w.step_with(reclaimed, mut ui.FakeShell {}, ui.OutlineText {}, draw)
+        let base_w = ui.Scene.open<Msg>(128, 1100.0, 600.0)
+        base_w.prefer(.Instant)
+        let _ = base_w.step_with(nested_state(), mut ui.FakeShell {}, ui.OutlineText {}, draw)
+        assert w.slab.v.decl.canvases.len() > base_w.slab.v.decl.canvases.len()
+        let _ = reclaimed
     }
 }
