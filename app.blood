@@ -236,9 +236,11 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                     if tile.others || tile.rect.w < 18.0 || tile.rect.h < 12.0 { continue }
                     let node = s.tree.nodes[tile.node]
                     let label = node.name.clone()
+                    let size = ""
                     if tile.rect.w >= 130.0 {
+                        size = human_bytes_short(node.bytes)
                         label.push("  ")
-                        label.push(human_bytes_short(node.bytes))
+                        label.push(size)
                     }
                     let lx = tile.rect.x + 4.0
                     let ly = tile.rect.y + 2.0
@@ -250,9 +252,33 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                         lw = h.w - 8.0
                         lh = h.h - 4.0
                     }
-                    let tw = v.measure_text(label, label_font)
-                    if label_fits(tw, lw, lh) {
-                        let _ = v.paint_text(label, ui.PaintText {
+                    let full_w = v.measure_text(label, label_font)
+                    let text_to_paint: Option<str> = if label_fits(full_w, lw, lh) {
+                        .Some(label)
+                    } else {
+                        if size.is_empty() { size = human_bytes_short(node.bytes) }
+                        let suffix_chars = 4u64 + std.text.char_count(size)
+                        let name_chars = std.text.char_count(node.name)
+                        let full_chars = std.text.char_count(label)
+                        let keep = guess_prefix_chars(name_chars, full_chars, full_w, suffix_chars, lw)
+                        let shown: Option<str> = .None
+                        while keep >= MIN_TRUNCATED_CHARS {
+                            let candidate = truncated_label(node.name, size, keep)
+                            let cw = v.measure_text(candidate, label_font)
+                            if cw <= lw {
+                                if label_fits(cw, lw, lh) { shown = .Some(candidate) }
+                                break
+                            }
+                            let total_chars = keep + suffix_chars
+                            let per_char = cw / total_chars.to_f32()
+                            let fit_chars = if per_char > 0.0 { (lw / per_char).to_u64() } else { 0u64 }
+                            let next = if fit_chars > suffix_chars { fit_chars - suffix_chars } else { 0u64 }
+                            keep = if next < keep { next } else { keep - 1u64 }
+                        }
+                        shown
+                    }
+                    if text_to_paint is .Some(text) {
+                        let _ = v.paint_text(text, ui.PaintText {
                             at: ui.Rect.new(lx, ly, lw, lh)
                             color: label_color
                             font: label_font
@@ -612,6 +638,40 @@ pub fn input_reply(tiles: [Tile], move e: ui.InputEvent, current_hover: Option<u
 
 pub fn label_fits(text_width: f32, tile_width: f32, tile_height: f32) -> bool {
     text_width <= tile_width && tile_height >= 10.0
+}
+
+priv const MIN_TRUNCATED_CHARS: u64 = 3u64
+
+priv fn prefix_end(s: str, chars: u64) -> u64 {
+    let at: u64 = 0
+    let left = chars
+    while left > 0u64 && at < s.len() {
+        let d = std.text.decode_char(s, at)
+        at += d.len
+        left -= 1u64
+    }
+    at
+}
+
+priv fn truncated_label(name: str, size: str, keep: u64) -> str {
+    let end = prefix_end(name, keep)
+    let out = std.text.with_capacity(end + 4u64 + size.len())
+    if end > 0u64 { out.push(name[0..end]) }
+    out.push("... ")
+    out.push(size)
+    out
+}
+
+priv fn guess_prefix_chars(
+    name_chars: u64,
+    full_chars: u64,
+    full_w: f32,
+    suffix_chars: u64,
+    max_w: f32,
+) -> u64 {
+    if full_chars == 0u64 || full_w <= 0.0 || max_w <= 0.0 { return 0u64 }
+    let room = max_w / (full_w / full_chars.to_f32()) - suffix_chars.to_f32()
+    if room <= 0.0 { 0u64 } else { std.num.min<u64>(room.to_u64(), name_chars) }
 }
 
 pub fn hit_node(tiles: [Tile], x: f32, y: f32) -> u64 {

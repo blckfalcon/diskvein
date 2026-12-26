@@ -123,7 +123,87 @@ test "hover hits the deepest tile and leaves clear it" {
     }
 }
 
-test "labels that do not fit are suppressed" {
+priv fn single_long_file_state() -> State {
+    let nodes: Vec<Node> = [
+        Node { name: "/sample", kind: .Dir, bytes: 100, files: 1, children: [1], category: .Other },
+        Node { name: "this-is-an-extremely-long-file-name-that-cannot-possibly-fit-in-the-tile.txt", kind: .File, bytes: 100, files: 1, children: [], category: .Other },
+    ]
+    State {
+        path: "/sample"
+        tree: Tree {
+            nodes
+            root: 0
+            path: "/sample"
+            total_bytes: 100
+            total_files: 1
+            unreadable: 0
+            root_ok: true
+        }
+        view_root: 0
+    }
+}
+
+priv fn painted_texts(w: ui.Scene<Msg>) -> Vec<str> {
+    let out: Vec<str> = []
+    let pt = w.slab.v.decl.paint_texts
+    let bytes = w.slab.v.decl.bytes
+    for i in 0..pt.len() {
+        let off = pt[i].byte_off.to_u64()
+        let len = pt[i].byte_len.to_u64()
+        let text = std.text.from_utf8_slice(bytes[off..off + len]) ?? ""
+        out.push(text)
+    }
+    out
+}
+
+test "truncated labels keep a UTF-8 prefix and fit estimate" {
+    let name = "héllo-world.txt"
+    assert prefix_end(name, 0u64) == 0u64
+    assert prefix_end(name, 1u64) == 1u64
+    assert prefix_end(name, 2u64) == 3u64
+    assert prefix_end(name, 100u64) == name.len()
+    assert truncated_label(name, "29GiB", 3u64) == "hél... 29GiB"
+    assert guess_prefix_chars(50u64, 60u64, 600.0, 10u64, 300.0) == 20u64
+    assert guess_prefix_chars(5u64, 10u64, 100.0, 10u64, 50.0) == 0u64
+    assert guess_prefix_chars(5u64, 5u64, 50.0, 0u64, 500.0) == 5u64
+    assert guess_prefix_chars(5u64, 0u64, 0.0, 0u64, 100.0) == 0u64
+}
+
+test "long labels truncate to a prefix and the size" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
+    let full = "this-is-an-extremely-long-file-name-that-cannot-possibly-fit-in-the-tile.txt"
+
+    let wide = ui.Scene.open<Msg>(64, 180.0, 160.0)
+    wide.prefer(.Instant)
+    let _ = wide.step_with(single_long_file_state(), mut ui.FakeShell {}, ui.OutlineText {}, draw)
+    let wide_texts = painted_texts(wide)
+    assert wide_texts.len() == 1u64
+    assert wide_texts[0].starts_with("this-is-an-ext")
+    assert wide_texts[0].ends_with("... 100B")
+
+    let narrow = ui.Scene.open<Msg>(64, 120.0, 160.0)
+    narrow.prefer(.Instant)
+    let _ = narrow.step_with(single_long_file_state(), mut ui.FakeShell {}, ui.OutlineText {}, draw)
+    let narrow_texts = painted_texts(narrow)
+    assert narrow_texts.len() == 1u64
+    assert narrow_texts[0].starts_with("this-")
+    assert narrow_texts[0].ends_with("... 100B")
+
+    let tiny = ui.Scene.open<Msg>(64, 90.0, 160.0)
+    tiny.prefer(.Instant)
+    let _ = tiny.step_with(single_long_file_state(), mut ui.FakeShell {}, ui.OutlineText {}, draw)
+    assert painted_texts(tiny).len() == 0u64
+
+    let full_fit = ui.Scene.open<Msg>(64, 800.0, 160.0)
+    full_fit.prefer(.Instant)
+    let _ = full_fit.step_with(single_long_file_state(), mut ui.FakeShell {}, ui.OutlineText {}, draw)
+    let full_texts = painted_texts(full_fit)
+    assert full_texts.len() == 1u64
+    assert full_texts[0] == "${full}  100B"
+    }
+}
+
+test "label_fits rejects text wider or shorter than a label" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
     let long_nodes: Vec<Node> = [
         Node { name: "/sample", kind: .Dir, bytes: 100, files: 1, children: [1], category: .Other },
