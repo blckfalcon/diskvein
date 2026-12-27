@@ -376,6 +376,13 @@ priv fn painted_texts(w: ui.Scene<Msg>) -> Vec<str> {
     out
 }
 
+test "scan progress lane phase advances with ticks" {
+    assert scan_phase(0u64) == 0.0
+    assert scan_phase(1u64) > 0.0
+    assert scan_phase(249u64) != scan_phase(0u64)
+    assert scan_phase(250u64) == 0.0
+}
+
 test "truncated labels keep a UTF-8 prefix and fit estimate" {
     let name = "héllo-world.txt"
     assert prefix_end(name, 0u64) == 0u64
@@ -1059,13 +1066,13 @@ test "option toggles reproject without rescanning and preserve view, marks, and 
         assert resolve_path(s.tree, added_path) is .None
 
         ui.dispatch_with(mut w, mut s, .Rescan, draw, scene_on)
-        assert s.scanning
+        assert s.scan.is_scanning()
         assert resolve_path(s.tree, added_path) is .None
         let _ = w.step_with(s, mut sh, text, draw)
         let scanning_label = w.a11y.speak(ui.key("root").child("footer").child("scanning"))
         assert scanning_label.contains("Scanning")
         ui.dispatch_with(mut w, mut s, .RunScan, draw, scene_on)
-        assert !s.scanning
+        assert !s.scan.is_scanning()
         assert resolve_path(s.tree, added_path) is .Some(_)
         assert s.tree.total_bytes == 72u64 && s.tree.total_files == 10u64
         let view_path = node_path(s.tree, s.view_root) ?? ""
@@ -1169,7 +1176,6 @@ test "legend lists each category once and switches to age buckets" {
             let spoken = w.a11y.speak(id.child("label"))
             assert spoken.contains(cats[i].label())
         }
-        // 4 tile fills + 2 top-level accent strips.
         assert w.slab.v.decl.paints.len() == 6u64
 
         let aged = nested_state()
@@ -1182,7 +1188,6 @@ test "legend lists each category once and switches to age buckets" {
             let id = ui.key("root").child("legend").child("legend_age_${i}")
             assert wa.a11y.speak(id.child("label")).contains(age_label(i))
         }
-        // Age mode drops the category accent strips.
         assert wa.slab.v.decl.paints.len() == 4u64
     }
 }
@@ -1263,7 +1268,6 @@ test "search bar filters live, keeps ancestor context and clears with escape" {
             assert false
         }
 
-        // The layout and ancestor sizes stay exactly as they were.
         let after = layout(s.tree, view_root_of(s), area, LayoutOptions {})
         assert before.len() == after.len()
         for i in 0..before.len() {
@@ -1357,5 +1361,147 @@ test "insights panel lists reclaimable summary and largest folders with traced t
 
         ui.dispatch_with(mut w, mut s, .CloseInsights, draw, scene_on)
         assert !s.insights_open
+    }
+}
+
+test "live scan overview renders a bounded preview that is non-actionable and cancels cleanly" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
+        let t = std.test.TempDir.with_prefix("dv-live-ui")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.write_text(t.join("sample.bin")?, "sample")?
+        let job = ScanJob.start(t.path(), ScanOptions.defaults())
+        let s = nested_state()
+        s.marks.push(Mark { path: "/sample/top.txt", bytes: 30, files: 1, is_dir: false, on_volume: true })
+        s.selected = .Some(4u64)
+        let entries: Vec<PreviewEntry> = [
+            PreviewEntry { name: "sub", bytes: 120u64, files: 2u64 },
+            PreviewEntry { name: "ghost", bytes: 30u64, files: 2u64 },
+        ]
+        s.scan = .Scanning {
+            job
+            intent: .Rescan
+            target: "/sample"
+            progress: ScanProgress { files: 4u64, dirs: 2u64, bytes: 150u64, errors: 1u64 }
+            preview: ScanPreview { entries, directory: "/sample/sub/deep" }
+            epoch: 1u64
+            ticks: 3u64
+            started_ns: 0u64
+            elapsed_ms: 1500u64
+        }
+        let w = ui.Scene.open<Msg>(128, 900.0, 620.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(s, mut sh, text, draw)
+        let overview = ui.key("root").child("main").child("scan_overview")
+        assert w.rect_of(overview) is .Some(_)
+        assert w.rect_of(overview.child("scan_preview")) is .Some(_)
+        assert w.a11y.speak(overview.child("scan_header").child("cancel_scan")).contains("Stop scan")
+        assert w.a11y.speak(overview.child("progress_lanes").child("lane_bytes").child("value")).contains(human_bytes(150))
+        assert w.a11y.speak(overview.child("progress_lanes").child("lane_files").child("value")).contains(human_count(4))
+        assert w.a11y.speak(overview.child("progress_lanes").child("lane_errors").child("value")).contains(human_count(1))
+        assert w.a11y.speak(overview.child("scan_directory")).contains("deep")
+        let shown = painted_texts(w)
+        let saw_preview_name = for label in shown {
+            if label.contains("sub") || label.contains("ghost") { break true }
+        } else { false }
+        assert saw_preview_name
+        assert resolve_path(s.tree, "/sample/ghost") is .None
+
+        ui.dispatch_with(mut w, mut s, .Click { node: 2u64 }, draw, scene_on)
+        ui.dispatch_with(mut w, mut s, .Mark { node: 2u64 }, draw, scene_on)
+        ui.dispatch_with(mut w, mut s, .OpenReview, draw, scene_on)
+        ui.dispatch_with(mut w, mut s, .CommitRemoval, draw, scene_on)
+        assert s.marks.len() == 1u64
+        assert s.selected is .Some(4u64)
+        assert s.review.is_closed()
+        assert (std.sys.Fs.exists("/sample/top.txt") ?? false) == false
+
+        ui.dispatch_with(mut w, mut s, .CancelScan, draw, scene_on)
+        assert !s.scan.is_scanning()
+        assert s.scan.preview().entries.is_empty()
+        assert s.scan.progress().files == 0u64 && s.scan.progress().bytes == 0u64
+        assert s.notice.contains("cancelled")
+        assert resolve_path(s.tree, "/sample/sub/deep.txt") is .Some(_)
+        assert s.marks.len() == 1u64
+        assert s.selected is .Some(4u64)
+    }
+}
+
+test "rescan progresses through live scan ticks and swaps in the completed tree" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
+        let t = std.test.TempDir.with_prefix("dv-live-rescan")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path()
+        std.sys.write_text(std.path.join(root, "old.txt"), "old")?
+        let opts = ScanOptions { apparent: true, one_filesystem: true, dedup_hardlinks: true }
+        let tree = scan(root, opts)
+        let s = State { path: root.clone(), tree, view_root: 0 }
+        let old_node = resolve_path(s.tree, std.path.join(root, "old.txt")) ?? NO_NODE
+        assert old_node != NO_NODE
+        s.selected = .Some(old_node)
+        s.marks.push(Mark { path: std.path.join(root, "old.txt"), bytes: 3u64, files: 1u64, is_dir: false, on_volume: true })
+        std.sys.write_text(std.path.join(root, "new.txt"), "new")?
+        let w = ui.Scene.open<Msg>(128, 800.0, 600.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(s, mut sh, text, draw)
+
+        ui.dispatch_with(mut w, mut s, .Rescan, draw, scene_on)
+        assert s.scan.is_scanning()
+        assert resolve_path(s.tree, std.path.join(root, "new.txt")) is .None
+        assert !s.scan.preview().entries.is_empty()
+        let progress = s.scan.progress()
+        assert progress.dirs >= 1u64 && progress.files >= 1u64
+        let _ = w.step_with(s, mut sh, text, draw)
+        let overview = ui.key("root").child("main").child("scan_overview")
+        assert w.rect_of(overview) is .Some(_)
+        assert w.a11y.speak(ui.key("root").child("footer").child("scanning")).contains("Scanning")
+
+        let ticks = 0u64
+        while s.scan.is_scanning() && ticks < 200u64 {
+            ui.dispatch_with(mut w, mut s, .ScanTick { epoch: s.scan.epoch() }, draw, scene_on)
+            ticks += 1u64
+        }
+        assert !s.scan.is_scanning()
+        assert s.scan.preview().entries.is_empty()
+        assert resolve_path(s.tree, std.path.join(root, "new.txt")) is .Some(_)
+        assert s.notice == "rescanned"
+        assert s.marks.len() == 1u64
+        assert s.selected is .Some(_)
+        assert (node_path(s.tree, s.selected ?? NO_NODE) ?? "") == std.path.join(root, "old.txt")
+    }
+}
+
+test "escape cancels a live rescan and keeps the previous tree and marks" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
+        let t = std.test.TempDir.with_prefix("dv-cancel-ui")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path()
+        std.sys.write_text(std.path.join(root, "keep.txt"), "keep")?
+        let opts = ScanOptions { apparent: true, one_filesystem: true, dedup_hardlinks: true }
+        let tree = scan(root, opts)
+        let s = State { path: root.clone(), tree, view_root: 0 }
+        s.marks.push(Mark { path: std.path.join(root, "keep.txt"), bytes: 4u64, files: 1u64, is_dir: false, on_volume: true })
+        std.sys.write_text(std.path.join(root, "later.txt"), "later")?
+        let w = ui.Scene.open<Msg>(128, 800.0, 600.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(s, mut sh, text, draw)
+        ui.dispatch_with(mut w, mut s, .Rescan, draw, scene_on)
+        assert s.scan.is_scanning()
+        ui.dispatch_with(mut w, mut s, .Escape, draw, scene_on)
+        assert !s.scan.is_scanning()
+        assert s.scan.preview().entries.is_empty()
+        assert s.scan.progress().files == 0u64
+        assert resolve_path(s.tree, std.path.join(root, "keep.txt")) is .Some(_)
+        assert resolve_path(s.tree, std.path.join(root, "later.txt")) is .None
+        assert s.marks.len() == 1u64
+        assert s.notice.contains("cancelled")
+        ui.dispatch_with(mut w, mut s, .RunScan, draw, scene_on)
+        assert !s.scan.is_scanning()
+        assert resolve_path(s.tree, std.path.join(root, "later.txt")) is .None
     }
 }

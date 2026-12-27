@@ -69,15 +69,62 @@ pub fn ScanOptions.defaults() -> ScanOptions {
 }
 
 pub const NO_LINK: u32 = 4294967295u32
+pub const PREVIEW_LIMIT: u64 = 128u64
+pub const PREVIEW_OVERFLOW_NAME: str = "Other indexed paths"
+pub const PREVIEW_ROOT_FILES: str = "Files in root"
 priv const MAX_ERROR_DETAIL: u64 = 50u64
 priv const META_BATCH: u64 = 1024u64
 priv const PAR_MIN_ENTRIES: u64 = 16u64
+
+@derive(Copy, Eq, Show, Default)
+pub struct ScanProgress {
+    pub files: u64 = 0
+    pub dirs: u64 = 0
+    pub bytes: u64 = 0
+    pub errors: u64 = 0
+}
+
+@derive(Eq, Show, Default)
+pub struct PreviewEntry {
+    pub name: str = ""
+    pub bytes: u64 = 0
+    pub files: u64 = 0
+}
+
+@derive(Eq, Show, Default)
+pub struct ScanPreview {
+    pub entries: Vec<PreviewEntry> = []
+    pub directory: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum ScanJobState { Running, Done, Cancelled, Failed }
 
 priv struct Arena {
     nodes: Vec<Node>
     hardlinks: Vec<(u64, u64, u64)>
     unreadable: u64
     errors: Vec<str>
+}
+
+priv struct PendingJobDir {
+    id: u64
+    path: str
+    bucket: str
+}
+
+pub struct ScanJob {
+    path: str
+    options: ScanOptions
+    state: ScanJobState = .Running
+    native: bool = false
+    root_dev: u64 = 0
+    boundaries: Vec<str> = []
+    arena: Arena
+    pending: Vec<PendingJobDir> = []
+    cursor: u64 = 0
+    progress: ScanProgress = ScanProgress {}
+    preview: ScanPreview = ScanPreview {}
 }
 
 priv struct FsCtx {
@@ -240,6 +287,316 @@ priv fn is_virtual_dir_path(path: str) -> bool {
     let p = std.path.normalize(path)
     p == "/proc" || p == "/sys" || p == "/dev"
         || p == "/System/Volumes/Data" || p == "/Network"
+}
+
+pub fn ScanJob.start(path: str, options: ScanOptions) -> ScanJob
+    needs { std.sys.Fs, std.os.Libc } {
+    let root_meta = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { .. } => return failed_scan_job(path, options)
+    }
+    if root_meta.kind != .Dir { return failed_scan_job(path, options) }
+    let root_modified = timestamp_secs(root_meta.modified.ns)
+    let native = native_root_dir(path)
+    let boundaries = scan_mount_boundaries(path)
+    let initial_nodes: Vec<Node> = []
+    initial_nodes.push(Node {
+        name: path.clone()
+        kind: .Dir
+        bytes: 0
+        files: 0
+        children: []
+        category: .Other
+        parent: NO_NODE
+        modified: root_modified
+    })
+    let pending: Vec<PendingJobDir> = []
+    pending.push(PendingJobDir { id: 0u64, path: path.clone(), bucket: "" })
+    ScanJob {
+        path: path.clone()
+        options
+        native
+        root_dev: root_meta.dev
+        boundaries
+        arena: Arena { nodes: initial_nodes, hardlinks: [], unreadable: 0, errors: [] }
+        pending
+    }
+}
+
+priv fn failed_scan_job(path: str, options: ScanOptions) -> ScanJob {
+    ScanJob {
+        path: path.clone()
+        options
+        state: .Failed
+        arena: Arena { nodes: [], hardlinks: [], unreadable: 1, errors: [] }
+        progress: ScanProgress { files: 0, dirs: 0, bytes: 0, errors: 1 }
+    }
+}
+
+priv fn native_root_dir(path: str) -> bool needs { std.sys.Fs } {
+    let opened = try { std.sys.Fs.open(path, .Read)? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    let native = std.sys.Fs.native_fd(opened) is .Some(_)
+    let _ = try { std.sys.Fs.close(move opened)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+    native
+}
+
+pub fn ScanJob.step(mut job: ScanJob) -> bool
+    needs { std.sys.Fs, std.os.Libc } {
+    if job.state != .Running { return true }
+    if job.cursor < job.pending.len() {
+        let dir_id = job.pending[job.cursor].id
+        let dir_path = job.pending[job.cursor].path.clone()
+        let bucket = job.pending[job.cursor].bucket.clone()
+        job.cursor += 1u64
+        process_job_dir(mut job, dir_id, dir_path, bucket)
+    }
+    if job.state == .Running && job.cursor >= job.pending.len() {
+        job.state = .Done
+        job.pending.clear()
+    }
+    job.state != .Running
+}
+
+pub fn ScanJob.advance(mut job: ScanJob, budget_ns: u64) -> bool
+    needs { std.sys.Fs, std.os.Libc } {
+    if ScanJob.is_cancelled(job) || ScanJob.is_failed(job) { return true }
+    if job.state != .Running { return true }
+    let started = std.perf.now_ns()
+    while !ScanJob.step(mut job) {
+        if budget_ns > 0u64 {
+            let now = std.perf.now_ns()
+            if now >= started && now - started >= budget_ns { break }
+        }
+    }
+    job.state != .Running
+}
+
+pub fn ScanJob.cancel(mut job: ScanJob) {
+    if job.state != .Running { return }
+    job.state = .Cancelled
+    job.pending.clear()
+    job.cursor = 0u64
+    job.arena.nodes.clear()
+    job.arena.hardlinks.clear()
+    job.arena.errors.clear()
+    job.preview = ScanPreview {}
+}
+
+pub fn ScanJob.is_cancelled(job: ScanJob) -> bool { job.state == .Cancelled }
+
+pub fn ScanJob.is_failed(job: ScanJob) -> bool { job.state == .Failed }
+
+pub fn ScanJob.progress(job: ScanJob) -> ScanProgress { job.progress }
+
+pub fn ScanJob.preview(job: ScanJob) -> ScanPreview { job.preview.clone() }
+
+pub fn ScanJob.into_tree(move job: ScanJob) -> Tree {
+    let path = job.path.clone()
+    let options = job.options
+    let state = job.state
+    if state == .Done {
+        return finish_tree(path, move job.arena, options, false)
+    }
+    missing_root_tree(path)
+}
+
+priv fn job_record_error(mut job: ScanJob, path: str, detail: str) {
+    job.arena.unreadable += 1u64
+    job.progress.errors += 1u64
+    if job.arena.errors.len() < MAX_ERROR_DETAIL {
+        job.arena.errors.push("${path}: ${detail}")
+    }
+}
+
+priv fn preview_add(mut p: ScanPreview, bucket: str, bytes: u64, files: u64) {
+    let name = if bucket.is_empty() { PREVIEW_ROOT_FILES } else { bucket }
+    for i in 0..p.entries.len() {
+        if p.entries[i].name == name {
+            p.entries[i].bytes = std.u64.saturating_add(p.entries[i].bytes, bytes)
+            p.entries[i].files = std.u64.saturating_add(p.entries[i].files, files)
+            return
+        }
+    }
+    if p.entries.len() < PREVIEW_LIMIT {
+        p.entries.push(PreviewEntry { name: name.clone(), bytes, files })
+        return
+    }
+    if p.entries.len() == PREVIEW_LIMIT {
+        p.entries.push(PreviewEntry { name: PREVIEW_OVERFLOW_NAME.clone(), bytes, files })
+    } else {
+        let last = p.entries.len() - 1u64
+        p.entries[last].bytes = std.u64.saturating_add(p.entries[last].bytes, bytes)
+        p.entries[last].files = std.u64.saturating_add(p.entries[last].files, files)
+    }
+}
+
+priv fn process_job_dir(
+    mut job: ScanJob,
+    dir_id: u64,
+    dir_path: str,
+    bucket: str,
+) needs { std.sys.Fs, std.os.Libc } {
+    job.progress.dirs += 1u64
+    let entries = try { std.sys.Fs.list(dir_path)? } catch {
+        std.sys.IoError { .. } => {
+            job_record_error(mut job, dir_path, "directory listing failed")
+            return
+        }
+    }
+    let parent_category = job.arena.nodes[dir_id].category
+    let local_alloc: u64 = 0
+    let local_apparent: u64 = 0
+    let local_files: u64 = 0
+    for entry in entries {
+        let child_path = std.path.join(dir_path, entry.name)
+        let hidden = entry.hidden || entry.name.starts_with(".")
+        let stats: Option<(std.sys.Stat, u64, u64)> = if job.native {
+            try {
+                let st = std.os.lstat(child_path)?
+                if std.sys.stat_mode(st) == 0u16 {
+                    job_record_error(mut job, child_path, "metadata unavailable")
+                    .None
+                } else {
+                    let meta = std.sys.stat_meta(st)
+                    let blocks = std.sys.stat_blocks(st)
+                    let alloc = if blocks > 0 { blocks.to_u64() * 512u64 } else { 0u64 }
+                    .Some((meta, alloc, meta.len))
+                }
+            } catch {
+                std.os.Errno { .. } => {
+                    job_record_error(mut job, child_path, "metadata unavailable")
+                    .None
+                }
+            }
+        } else {
+            try {
+                let meta = std.sys.Fs.lstat(child_path)?
+                .Some((meta, meta.len, meta.len))
+            } catch {
+                std.sys.IoError { .. } => {
+                    job_record_error(mut job, child_path, "metadata unavailable")
+                    .None
+                }
+            }
+        }
+        if stats is .Some(found) {
+            let meta = found.0
+            if meta.kind == .Dir {
+                if job.options.one_filesystem
+                    && (meta.dev != job.root_dev
+                        || is_scan_boundary(job.boundaries, child_path)
+                        || is_virtual_dir_path(child_path)) {
+                    continue
+                }
+                let category = category_of_name(entry.name) ?? parent_category
+                let child_id = job.arena.nodes.len()
+                job.arena.nodes.push(Node {
+                    name: entry.name.clone()
+                    kind: .Dir
+                    bytes: 0
+                    files: 0
+                    children: []
+                    category
+                    parent: dir_id
+                    hidden
+                    modified: timestamp_secs(meta.modified.ns)
+                })
+                job.arena.nodes[dir_id].children.push(child_id)
+                let child_bucket = if bucket.is_empty() { entry.name.clone() } else { bucket.clone() }
+                job.pending.push(PendingJobDir { id: child_id, path: child_path, bucket: child_bucket })
+                continue
+            }
+            let node_kind = Kind.Other
+            let files: u64 = 0
+            if meta.kind == .File {
+                node_kind = .File
+                files = 1u64
+            } else if meta.kind == .Symlink {
+                node_kind = .Link
+            }
+            let link_slot = NO_LINK
+            if node_kind == .File && meta.nlink > 1u64 {
+                link_slot = job.arena.hardlinks.len().to_u32()
+                job.arena.hardlinks.push((meta.dev, meta.inode, meta.inode_hi))
+            }
+            let child_id = job.arena.nodes.len()
+            job.arena.nodes.push(Node {
+                name: entry.name.clone()
+                kind: node_kind
+                bytes: 0
+                files: 0
+                children: []
+                category: parent_category
+                parent: dir_id
+                allocated: found.1
+                apparent: found.2
+                raw_files: files
+                hidden
+                link_slot
+                modified: timestamp_secs(meta.modified.ns)
+            })
+            job.arena.nodes[dir_id].children.push(child_id)
+            local_alloc += found.1
+            local_apparent += found.2
+            local_files += files
+        }
+    }
+    let local_bytes = if job.options.apparent { local_apparent } else { local_alloc }
+    job.progress.files += local_files
+    job.progress.bytes = std.u64.saturating_add(job.progress.bytes, local_bytes)
+    if local_files > 0u64 || local_bytes > 0u64 {
+        preview_add(mut job.preview, bucket, local_bytes, local_files)
+        job.preview.directory = dir_path.clone()
+    }
+}
+
+pub fn preview_tree(preview: ScanPreview, metric: Metric) -> Tree {
+    let nodes: Vec<Node> = []
+    let root_name = if preview.directory.is_empty() { "preview" } else { preview.directory.clone() }
+    nodes.push(Node {
+        name: root_name.clone()
+        kind: .Dir
+        bytes: 0
+        files: 0
+        children: []
+        category: .Other
+        parent: NO_NODE
+    })
+    let total_bytes: u64 = 0
+    let total_files: u64 = 0
+    for i in 0..preview.entries.len() {
+        let e = preview.entries[i]
+        let cat = category_of_name(e.name) ?? .Other
+        let id = nodes.len()
+        nodes.push(Node {
+            name: e.name.clone()
+            kind: .File
+            bytes: e.bytes
+            files: e.files
+            children: []
+            category: cat
+            parent: 0u64
+        })
+        nodes[0u64].children.push(id)
+        total_bytes = std.u64.saturating_add(total_bytes, e.bytes)
+        total_files = std.u64.saturating_add(total_files, e.files)
+    }
+    nodes[0u64].bytes = total_bytes
+    nodes[0u64].files = total_files
+    Tree {
+        nodes
+        root: 0
+        path: root_name
+        total_bytes
+        total_files
+        unreadable: 0
+        root_ok: true
+        measured: true
+        metric
+    }
 }
 
 priv fn scan_fs_root(

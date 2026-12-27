@@ -25,6 +25,8 @@ pub enum Msg {
     CancelConfirm
     Rescan
     RunScan
+    ScanTick { epoch: u64 }
+    CancelScan
     ToggleApparent
     ToggleHidden
     ToggleHardlinks
@@ -67,6 +69,97 @@ pub enum Review {
     Confirming
 }
 
+@derive(Copy, Eq, Show)
+pub enum ScanIntent {
+    Rescan
+    OpenPath
+}
+
+pub enum ScanState {
+    Idle { epoch: u64 = 0u64 }
+    Scanning {
+        job: ScanJob
+        intent: ScanIntent
+        target: str
+        progress: ScanProgress
+        preview: ScanPreview
+        epoch: u64
+        ticks: u64
+        started_ns: u64
+        elapsed_ms: u64
+    }
+}
+
+impl std.Default for ScanState {
+    fn default() -> ScanState { .Idle { epoch: 0u64 } }
+}
+
+pub fn ScanState.is_scanning(state: ScanState) -> bool {
+    match state {
+        .Idle { .. } => false
+        .Scanning { .. } => true
+    }
+}
+
+pub fn ScanState.epoch(state: ScanState) -> u64 {
+    match state {
+        .Idle { epoch } => epoch
+        .Scanning { epoch, .. } => epoch
+    }
+}
+
+pub fn ScanState.progress(state: ScanState) -> ScanProgress {
+    match state {
+        .Idle { .. } => ScanProgress {}
+        .Scanning { progress, .. } => progress
+    }
+}
+
+pub fn ScanState.preview(state: ScanState) -> ScanPreview {
+    match state {
+        .Idle { .. } => ScanPreview {}
+        .Scanning { preview, .. } => preview.clone()
+    }
+}
+
+pub fn ScanState.target(state: ScanState) -> str {
+    match state {
+        .Idle { .. } => ""
+        .Scanning { target, .. } => target.clone()
+    }
+}
+
+pub fn ScanState.directory(state: ScanState) -> str {
+    match state {
+        .Idle { .. } => ""
+        .Scanning { preview, target, .. } => {
+            if !preview.directory.is_empty() {
+                preview.directory.clone()
+            } else {
+                target.clone()
+            }
+        }
+    }
+}
+
+pub fn ScanState.ticks(state: ScanState) -> u64 {
+    match state {
+        .Idle { .. } => 0u64
+        .Scanning { ticks, .. } => ticks
+    }
+}
+
+pub fn ScanState.elapsed_ms(state: ScanState) -> u64 {
+    match state {
+        .Idle { .. } => 0u64
+        .Scanning { elapsed_ms, .. } => elapsed_ms
+    }
+}
+
+pub const SCAN_STEP_NS: u64 = 8_000_000u64
+pub const SCAN_INITIAL_BUDGET_NS: u64 = 6_000_000u64
+pub const SCAN_TICK_MS: i64 = 4i64
+
 pub fn Review.is_closed(r: Review) -> bool {
     match r {
         .Closed => true
@@ -95,7 +188,7 @@ pub struct State {
     pub location_error: str = ""
     pub volumes: Vec<Volume> = []
     pub volume_highlight: u64 = 0
-    pub scanning: bool = false
+    pub scan: ScanState = .Idle { epoch: 0u64 }
     pub age_mode: bool = false
     pub now_sec: i64 = 0
     pub filter_query: str = ""
@@ -252,10 +345,11 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     let t = ui.Theme.dark()
     let vw = v.width()
     let vh = v.height()
+    let scanning = s.scan.is_scanning()
     let menu_bar_h: f32 = if vh >= 180.0 { 28.0 } else { 0.0 }
     let bar_h: f32 = 46.0
     let crumb_h: f32 = 28.0
-    let footer_h: f32 = if s.scanning { 72.0 } else { 54.0 }
+    let footer_h: f32 = if scanning { 72.0 } else { 54.0 }
     let help_h: f32 = if s.show_help { 92.0 } else { 0.0 }
     let options_h: f32 = if vh >= 220.0 { 30.0 } else { 0.0 }
     let legend_h: f32 = if vh >= 240.0 { 22.0 } else { 0.0 }
@@ -270,7 +364,10 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     let vr = view_root_of(s)
     let area = Rect { x: 0.0, y: 0.0, w: mosaic_w, h: mosaic_h }
     let view = s.view.clamped(area)
-    let tiles = layout(s.tree, vr, area, LayoutOptions {})
+    let tiles: Vec<Tile> = []
+    if !scanning {
+        tiles = layout(s.tree, vr, area, LayoutOptions {})
+    }
 
     let root_st = v.style(ui.Style { bg: .Some(t.bg) })
     let menu_bar_st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets { left: 4.0, top: 2.0, right: 14.0, bottom: 2.0 } })
@@ -374,6 +471,9 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             if s.location_open {
                 draw_location_panel(mut v, s, location_w, mosaic_h, panel_st, t)
             }
+            if scanning {
+                draw_scan_overview(mut v, s, mosaic_w, mosaic_h, panel_st, title_st, muted_st, track_st, t)
+            } else {
             v.stack("mosaic", ui.Box { w: .Fixed(mosaic_w), h: .Fixed(mosaic_h), style: mosaic_st }) { mut v =>
                 let has_marks = !s.marks.is_empty()
                 let hatch_lines: Vec<(f32, f32, f32, f32)> = []
@@ -564,18 +664,21 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             if !s.review.is_closed() {
                 draw_review_panel(mut v, s, panel_w, mosaic_h, panel_st, title_st, muted_st)
             }
+            }
         }
         v.col("footer", ui.Box { h: .Fixed(footer_h), style: footer_st, gap: 2.0 }) { mut v =>
-            v.row("tile_a11y", ui.Box { w: .Fill, h: .Fixed(1.0) }) { mut v =>
-                for tile in tiles {
-                    if tile.others { continue }
-                    let node = s.tree.nodes[tile.node]
-                    let label = "${node.name}, ${human_bytes(node.bytes)}, ${human_count(node.files)} files"
-                    let key = "t_${tile.node}"
-                    let selected = s.selected is .Some(sel) && sel == tile.node
-                    v.rect(key, ui.Box { w: .Fixed(1.0), h: .Fixed(1.0) })
-                    v.on_click(.Click { node: tile.node })
-                    v.describe(if selected { ui.SELECTED } else { 0u8 }, label)
+            if !scanning {
+                v.row("tile_a11y", ui.Box { w: .Fill, h: .Fixed(1.0) }) { mut v =>
+                    for tile in tiles {
+                        if tile.others { continue }
+                        let node = s.tree.nodes[tile.node]
+                        let label = "${node.name}, ${human_bytes(node.bytes)}, ${human_count(node.files)} files"
+                        let key = "t_${tile.node}"
+                        let selected = s.selected is .Some(sel) && sel == tile.node
+                        v.rect(key, ui.Box { w: .Fixed(1.0), h: .Fixed(1.0) })
+                        v.on_click(.Click { node: tile.node })
+                        v.describe(if selected { ui.SELECTED } else { 0u8 }, label)
+                    }
                 }
             }
             if details.is_empty() {
@@ -586,8 +689,15 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             if !s.notice.is_empty() {
                 v.text("notice", s.notice, muted_st)
             }
-            if s.scanning {
-                v.text("scanning", "Scanning…", title_st)
+            if scanning {
+                let progress = s.scan.progress()
+                let elapsed = s.scan.elapsed_ms()
+                let secs = if elapsed > 0u64 { elapsed / 1000u64 } else { 0u64 }
+                let line = "Scanning…  ${human_bytes(progress.bytes)}  ${human_count(progress.files)} files  ${human_count(progress.dirs)} dirs  ${secs} s"
+                v.text("scanning", line, title_st)
+                if progress.errors > 0u64 {
+                    v.text("scanning_errors", "${human_count(progress.errors)} unreadable", muted_st)
+                }
             }
         }
         v.key(.Escape, ui.Mods {}, .Escape)
@@ -625,6 +735,144 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         v.key(.Char { ch: 113u32 }, ui.Mods {}, .Quit)
         v.key(.Char { ch: 113u32 }, ui.Mods { cmd: true }, .Quit)
         v.key(.Char { ch: 113u32 }, ui.Mods { ctrl: true }, .Quit)
+    }
+}
+
+pub fn scan_phase(ticks: u64) -> f32 {
+    ((ticks * 4u64) % 1000u64).to_f32() / 1000.0
+}
+
+pub fn short_scan_path(path: str) -> str {
+    if path.is_empty() { return "" }
+    let names: Vec<str> = []
+    for part in path.split("/") {
+        if !part.is_empty() { names.push(part.clone()) }
+    }
+    if names.len() <= 3u64 { return path.clone() }
+    let out = "…"
+    let start = names.len() - 3u64
+    for i in start..names.len() {
+        out.push("/")
+        out.push(names[i])
+    }
+    out
+}
+
+priv fn draw_scan_lane(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    value: str,
+    value_st: ui.StyleId,
+    label_st: ui.StyleId,
+) {
+    v.col(key, ui.Box { w: .Fill, h: .Fixed(38.0), gap: 0.0 }) { mut v =>
+        v.text("value", value, value_st)
+        v.text("label", label, label_st)
+    }
+}
+
+priv fn paint_preview_label(
+    mut v: ui.View<Msg>,
+    rect: Rect,
+    name: str,
+    size: str,
+    font: ui.Font,
+    color: ui.Color,
+) {
+    if rect.w < 18.0 || rect.h < 12.0 { return }
+    let box = label_box(rect, .None)
+    if box.w <= 0.0 || box.h <= 0.0 { return }
+    let with_size = rect.w >= 130.0
+    let label = if with_size { "${name}  $size" } else { name.clone() }
+    let full_w = v.measure_text(label, font)
+    if label_fits(full_w, box.w, box.h) {
+        let _ = v.paint_text(label, ui.PaintText { at: ui.Rect.new(box.x, box.y, box.w, box.h), color, font })
+        return
+    }
+    let chars = std.text.char_count(name)
+    let keep: u64 = if chars > MIN_TRUNCATED_CHARS { chars - 1u64 } else { 0u64 }
+    while keep >= MIN_TRUNCATED_CHARS {
+        let end = prefix_end(name, keep)
+        let candidate = "${name[0..end]}…"
+        let cw = v.measure_text(candidate, font)
+        if label_fits(cw, box.w, box.h) {
+            let _ = v.paint_text(candidate, ui.PaintText { at: ui.Rect.new(box.x, box.y, box.w, box.h), color, font })
+            break
+        }
+        keep -= 1u64
+    }
+}
+
+priv fn draw_scan_overview(
+    mut v: ui.View<Msg>,
+    s: State,
+    w: f32,
+    h: f32,
+    panel_st: ui.StyleId,
+    title_st: ui.StyleId,
+    muted_st: ui.StyleId,
+    track_st: ui.StyleId,
+    t: ui.Theme,
+) {
+    let preview_st = v.style(ui.Style { bg: .Some(t.bg), clip_children: true })
+    let preview_w = if w > 24.0 { w - 24.0 } else { 0.0 }
+    let progress = s.scan.progress()
+    let preview = s.scan.preview()
+    let ticks = s.scan.ticks()
+    let directory = short_scan_path(s.scan.directory())
+    v.col("scan_overview", ui.Box { w: .Fixed(w), h: .Fixed(h), style: panel_st, gap: 4.0 }) { mut v =>
+        v.row("scan_header", ui.Box { h: .Fixed(30.0), align: .Center, gap: 8.0 }) { mut v =>
+            v.text("scan_heading", "Scanning", title_st)
+            v.text("scan_hint", "Live overview · incomplete · preview is not actionable", muted_st)
+            v.button("cancel_scan", "Stop scan", .CancelScan)
+        }
+        v.row("progress_lanes", ui.Box { h: .Fixed(40.0), gap: 10.0 }) { mut v =>
+            draw_scan_lane(mut v, "lane_bytes", "Measured", human_bytes(progress.bytes), title_st, muted_st)
+            draw_scan_lane(mut v, "lane_files", "Files", human_count(progress.files), title_st, muted_st)
+            draw_scan_lane(mut v, "lane_dirs", "Dirs", human_count(progress.dirs), title_st, muted_st)
+            draw_scan_lane(mut v, "lane_errors", "Unreadable", human_count(progress.errors), title_st, muted_st)
+        }
+        v.stack("progress_lane", ui.Box { h: .Fixed(6.0), style: track_st }) { mut v =>
+            if preview_w > 0.0 {
+                let phase = scan_phase(ticks)
+                let seg_w = preview_w * 0.24
+                let x = (preview_w - seg_w) * phase
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(x, 0.0, seg_w, 6.0)
+                    fill: t.accent
+                })
+            }
+        }
+        v.text("scan_directory", directory, muted_st)
+        let preview_h = if h > 150.0 { h - 150.0 } else { 0.0 }
+        if preview_h > 0.0 && !preview.entries.is_empty() && preview_w > 0.0 {
+            let metric = current_scan_options(s).metric
+            let ptree = preview_tree(preview, metric)
+            let ptiles = layout(ptree, ptree.root, Rect { x: 0.0, y: 0.0, w: preview_w, h: preview_h }, LayoutOptions { max_depth: 1, max_children: PREVIEW_LIMIT + 1u64 })
+            v.stack("scan_preview", ui.Box { w: .Fixed(preview_w), h: .Fixed(preview_h), style: preview_st }) { mut v =>
+                for tile in ptiles {
+                    let rect = tile.rect
+                    let fill = if tile.others {
+                        ui.Color.srgb(46, 49, 56, 1.0)
+                    } else {
+                        category_fill(ptree.nodes[tile.node].category, 0, t.bg)
+                    }
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect.new(rect.x, rect.y, rect.w, rect.h)
+                        fill
+                    })
+                }
+                for tile in ptiles {
+                    let rect = tile.rect
+                    let node = ptree.nodes[tile.node]
+                    let size = short_value(ptree, tile.node)
+                    paint_preview_label(mut v, rect, node.name, size, ui.Font.sized(FONT_BODY, ui.FACE_MEDIUM), label_ink())
+                }
+            }
+        } else if preview_h > 0.0 {
+            v.text("scan_waiting", "Waiting for the first measured entries…", muted_st)
+        }
     }
 }
 
@@ -1411,19 +1659,35 @@ pub fn resolve_location(raw: str) -> Option<str> needs { std.sys.Fs, std.sys.Env
     .Some(resolved)
 }
 
-pub fn open_location_path(mut s: State, raw: str) -> bool
-    needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, SpaceStatvfs } {
-    let path = if resolve_location(raw) is .Some(p) {
-        p
-    } else {
-        s.location_error = "cannot open that directory"
-        return false
+priv fn begin_scan(mut s: State, path: str, intent: ScanIntent)
+    needs { std.sys.Fs, std.os.Libc } {
+    let previous = std.mem.take(mut s.scan)
+    let epoch = previous.epoch() + 1u64
+    match move previous {
+        .Idle { .. } => {}
+        .Scanning { job, .. } => {
+            let old_job = job
+            ScanJob.cancel(mut old_job)
+        }
     }
-    let fresh = scan(path, current_scan_options(s))
-    if !fresh.root_ok {
-        s.location_error = "cannot read ${path}"
-        return false
+    let options = current_scan_options(s)
+    let job = ScanJob.start(path, options)
+    s.scan = .Scanning {
+        job
+        intent
+        target: path.clone()
+        progress: ScanProgress {}
+        preview: ScanPreview {}
+        epoch
+        ticks: 0u64
+        started_ns: std.perf.now_ns()
+        elapsed_ms: 0u64
     }
+    s.hover = .None
+}
+
+priv fn apply_open_tree(mut s: State, path: str, move fresh: Tree)
+    needs { SpaceStatvfs } {
     s.path = path.clone()
     s.tree = fresh
     s.view_root = s.tree.root
@@ -1446,6 +1710,174 @@ pub fn open_location_path(mut s: State, raw: str) -> bool
     s.location_error = ""
     refresh_measured_space(mut s)
     s.free_after = .None
+}
+
+priv fn apply_rescan_tree(mut s: State, move fresh: Tree) needs { SpaceStatvfs } {
+    let vr_path = node_path(s.tree, view_root_of(s)) ?? s.path.clone()
+    let sel_path: Option<str> = if s.selected is .Some(n) { node_path(s.tree, n) } else { .None }
+    s.tree = fresh
+    s.view_root = resolve_path(s.tree, vr_path) ?? s.tree.root
+    if sel_path is .Some(p) {
+        s.selected = resolve_path(s.tree, p)
+    } else {
+        s.selected = .None
+    }
+    s.hover = .None
+    s.view = View.identity()
+    refresh_marks(mut s.marks, s.tree)
+    refresh_filter(mut s)
+    refresh_insights(mut s)
+    refresh_measured_space(mut s)
+    s.free_after = .None
+    s.notice = "rescanned"
+}
+
+priv fn finish_scanning(
+    mut s: State,
+    move job: ScanJob,
+    intent: ScanIntent,
+    target: str,
+    epoch: u64,
+) -> bool needs { SpaceStatvfs } {
+    let fresh = ScanJob.into_tree(move job)
+    s.scan = .Idle { epoch: epoch + 1u64 }
+    if intent is .OpenPath {
+        if !fresh.root_ok {
+            s.location_error = "cannot read ${target}"
+            s.notice = "scan failed"
+            return false
+        }
+        apply_open_tree(mut s, target, move fresh)
+        return true
+    }
+    if !fresh.root_ok {
+        s.notice = "rescan failed"
+        return false
+    }
+    apply_rescan_tree(mut s, move fresh)
+    true
+}
+
+priv fn begin_rescan(mut s: State) needs { std.sys.Fs, std.os.Libc } {
+    let target = s.path.clone()
+    begin_scan(mut s, target, .Rescan)
+    let state = std.mem.take(mut s.scan)
+    s.scan = match move state {
+        .Idle { epoch } => .Idle { epoch }
+        .Scanning { job, intent, target, epoch, ticks, started_ns, .. } => {
+            let _ = ScanJob.step(mut job)
+            let progress = ScanJob.progress(job)
+            let preview = ScanJob.preview(job)
+            let now = std.perf.now_ns()
+            let elapsed = if now >= started_ns { (now - started_ns) / 1_000_000u64 } else { 0u64 }
+            .Scanning { job, intent, target, progress, preview, epoch, ticks, started_ns, elapsed_ms: elapsed }
+        }
+    }
+    s.notice = ""
+}
+
+priv fn cancel_scan(mut s: State) {
+    let state = std.mem.take(mut s.scan)
+    match move state {
+        .Idle { epoch } => {
+            s.scan = .Idle { epoch }
+        }
+        .Scanning { job, intent, epoch, .. } => {
+            let old_job = job
+            ScanJob.cancel(mut old_job)
+            s.scan = .Idle { epoch: epoch + 1u64 }
+            if intent is .OpenPath { s.location_error = "" }
+        }
+    }
+    s.notice = "scan cancelled"
+}
+
+priv fn drive_scan_tick(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.os.Libc, SpaceStatvfs } {
+    let state = std.mem.take(mut s.scan)
+    match move state {
+        .Idle { epoch } => {
+            s.scan = .Idle { epoch }
+        }
+        .Scanning { job, intent, target, epoch, ticks, started_ns, .. } => {
+            let done = ScanJob.advance(mut job, SCAN_STEP_NS)
+            if done {
+                let _ = finish_scanning(mut s, move job, intent, target, epoch)
+            } else {
+                let progress = ScanJob.progress(job)
+                let preview = ScanJob.preview(job)
+                let now = std.perf.now_ns()
+                let elapsed = if now >= started_ns { (now - started_ns) / 1_000_000u64 } else { 0u64 }
+                s.scan = .Scanning {
+                    job
+                    intent
+                    target
+                    progress
+                    preview
+                    epoch
+                    ticks: ticks + 1u64
+                    started_ns
+                    elapsed_ms: elapsed
+                }
+                cmds.after(std.time.millis(SCAN_TICK_MS), .ScanTick { epoch })
+            }
+        }
+    }
+}
+
+priv fn complete_scan_now(mut s: State) needs { std.sys.Fs, std.os.Libc, SpaceStatvfs } {
+    let state = std.mem.take(mut s.scan)
+    match move state {
+        .Idle { epoch } => {
+            s.scan = .Idle { epoch }
+        }
+        .Scanning { job, intent, target, epoch, .. } => {
+            let _ = ScanJob.advance(mut job, 0u64)
+            let _ = finish_scanning(mut s, move job, intent, target, epoch)
+        }
+    }
+}
+
+pub fn open_location_path(mut s: State, raw: str) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, SpaceStatvfs } {
+    let path = if resolve_location(raw) is .Some(p) {
+        p
+    } else {
+        s.location_error = "cannot open that directory"
+        return false
+    }
+    if s.scan.is_scanning() { cancel_scan(mut s) }
+    begin_scan(mut s, path, .OpenPath)
+    s.location_open = false
+    s.location_path = ""
+    s.location_error = ""
+    s.notice = ""
+    let state = std.mem.take(mut s.scan)
+    match move state {
+        .Idle { epoch } => {
+            s.scan = .Idle { epoch }
+        }
+        .Scanning { job, intent, target, epoch, ticks, started_ns, .. } => {
+            let done = ScanJob.advance(mut job, SCAN_INITIAL_BUDGET_NS)
+            if done {
+                return finish_scanning(mut s, move job, intent, target, epoch)
+            }
+            let progress = ScanJob.progress(job)
+            let preview = ScanJob.preview(job)
+            let now = std.perf.now_ns()
+            let elapsed = if now >= started_ns { (now - started_ns) / 1_000_000u64 } else { 0u64 }
+            s.scan = .Scanning {
+                job
+                intent
+                target
+                progress
+                preview
+                epoch
+                ticks
+                started_ns
+                elapsed_ms: elapsed
+            }
+        }
+    }
     true
 }
 
@@ -1461,7 +1893,7 @@ priv fn show_location_picker(mut s: State) needs { std.sys.Fs, std.sys.Env } {
 }
 
 priv fn go_parent(mut s: State)
-    needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, SpaceStatvfs } {
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, SpaceStatvfs } {
     let vr = view_root_of(s)
     if vr != s.tree.root {
         if node_parent(s.tree, vr) is .Some(parent) {
@@ -1479,7 +1911,7 @@ priv fn go_parent(mut s: State)
 }
 
 priv fn submit_location(mut s: State)
-    needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, SpaceStatvfs } {
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, SpaceStatvfs } {
     let typed = std.text.trim(s.location_path)
     if !typed.is_empty() {
         let raw = s.location_path.clone()
@@ -1496,7 +1928,7 @@ priv fn submit_location(mut s: State)
 }
 
 priv fn pick_volume(mut s: State, index: u64)
-    needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, SpaceStatvfs } {
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, SpaceStatvfs } {
     if index >= s.volumes.len() { return }
     s.volume_highlight = index
     let point = s.volumes[index].point.clone()
@@ -1607,31 +2039,6 @@ priv fn toggle_age(mut s: State) {
         s.age_mode = true
         s.notice = "age colours"
     }
-}
-
-priv fn rescan_state(mut s: State) needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks, SpaceStatvfs } {
-    let vr_path = node_path(s.tree, view_root_of(s)) ?? s.path.clone()
-    let sel_path: Option<str> = if s.selected is .Some(n) { node_path(s.tree, n) } else { .None }
-    let fresh = scan(s.path, current_scan_options(s))
-    if !fresh.root_ok {
-        s.notice = "rescan failed"
-        return
-    }
-    s.tree = fresh
-    s.view_root = resolve_path(s.tree, vr_path) ?? s.tree.root
-    if sel_path is .Some(p) {
-        s.selected = resolve_path(s.tree, p)
-    } else {
-        s.selected = .None
-    }
-    s.hover = .None
-    s.view = View.identity()
-    refresh_marks(mut s.marks, s.tree)
-    refresh_filter(mut s)
-    refresh_insights(mut s)
-    refresh_measured_space(mut s)
-    s.free_after = .None
-    s.notice = "rescanned"
 }
 
 priv fn perform_removal(mut s: State, mode: RemovalMode) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, SpaceStatvfs } {
@@ -1772,12 +2179,15 @@ priv fn zoom_by(mut s: State, factor: f32) {
 
 pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, SpaceStatvfs, std.sys.Clock } {
     s.now_sec = std.time.wall_ns() / 1_000_000_000
-    if s.scanning {
+    if s.scan.is_scanning() {
         match move msg {
-            .RunScan => {
-                rescan_state(mut s)
-                s.scanning = false
+            .ScanTick { epoch } => {
+                if epoch == s.scan.epoch() {
+                    drive_scan_tick(mut s, mut cmds)
+                }
             }
+            .RunScan => complete_scan_now(mut s)
+            .CancelScan | .Escape => cancel_scan(mut s)
             .Quit => cmds.quit()
             _ => {}
         }
@@ -1805,6 +2215,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
             .Quit => cmds.quit()
             _ => {}
         }
+        if s.scan.is_scanning() { cmds.after(std.time.millis(SCAN_TICK_MS), .ScanTick { epoch: s.scan.epoch() }) }
         return
     }
     if step_review(mut s, msg.clone()) { return }
@@ -1932,13 +2343,11 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         .ConfirmRemoval => {}
         .CancelConfirm => {}
         .Rescan => {
-            if s.review.is_closed() {
-                s.scanning = true
-                s.notice = ""
-                cmds.after(std.time.millis(32i64), .RunScan)
-            }
+            if s.review.is_closed() { begin_rescan(mut s) }
         }
         .RunScan => {}
+        .ScanTick { epoch: _ } => {}
+        .CancelScan => {}
         .ToggleApparent => {
             if s.review.is_closed() { toggle_apparent(mut s) }
         }
@@ -2024,11 +2433,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
             if index == 0u64 {
                 if s.review.is_closed() { show_location_picker(mut s) }
             } else if index == 1u64 {
-                if s.review.is_closed() {
-                    s.scanning = true
-                    s.notice = ""
-                    cmds.after(std.time.millis(32i64), .RunScan)
-                }
+                if s.review.is_closed() { begin_rescan(mut s) }
             } else if index == 2u64 {
                 if s.review.is_closed() { zoom_by(mut s, 1.25) }
             } else if index == 3u64 {
@@ -2042,6 +2447,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
             }
         }
     }
+    if s.scan.is_scanning() { cmds.after(std.time.millis(SCAN_TICK_MS), .ScanTick { epoch: s.scan.epoch() }) }
 }
 
 pub fn run(move path: str, move tree: Tree) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, SpaceStatvfs, std.sys.Clock } {

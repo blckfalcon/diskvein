@@ -400,3 +400,119 @@ test "mount boundaries and virtual roots are excluded only below the scan root" 
     assert is_virtual_dir_path("/sys/")
     assert !is_virtual_dir_path("/proc2")
 }
+
+test "incremental scan job matches serial totals with counters and top-level preview" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("dv-job")?
+        defer std.test.TempDir.close_quiet(move t)
+        let deep = t.join("sub/deep")?
+        std.sys.Fs.make_dir_all(deep)?
+        std.sys.write_text(t.join("a.bin")?, "0123456789")?
+        std.sys.write_text(t.join("sub/b.bin")?, "hello")?
+        std.sys.write_text(t.join("sub/deep/c.bin")?, "xy")?
+        let opts = ScanOptions { apparent: true, one_filesystem: true, dedup_hardlinks: true }
+        let job = ScanJob.start(t.path(), opts)
+        assert !ScanJob.is_failed(job) && !ScanJob.is_cancelled(job)
+        let done = false
+        while !done {
+            done = ScanJob.step(mut job)
+        }
+        let progress = ScanJob.progress(job)
+        assert progress.files == 3u64
+        assert progress.dirs == 3u64
+        assert progress.bytes == 17u64
+        assert progress.errors == 0u64
+        let preview = ScanJob.preview(job)
+        assert preview.entries.len() == 2u64
+        assert preview.entries[0u64].name == PREVIEW_ROOT_FILES
+        assert preview.entries[0u64].bytes == 10u64 && preview.entries[0u64].files == 1u64
+        assert preview.entries[1u64].name == "sub"
+        assert preview.entries[1u64].bytes == 7u64 && preview.entries[1u64].files == 2u64
+        assert !preview.directory.is_empty()
+        let pt = preview_tree(preview, .Bytes)
+        assert pt.total_bytes == 17u64 && pt.total_files == 3u64
+        assert pt.nodes[0u64].children.len() == 2u64
+        let tree = ScanJob.into_tree(move job)
+        let expected = scan(t.path(), opts)
+        assert tree.root_ok && expected.root_ok
+        assert tree.total_bytes == expected.total_bytes
+        assert tree.total_files == expected.total_files
+        assert tree.nodes.len() == expected.nodes.len()
+        assert !tree.parallel
+    }
+}
+
+test "preview buckets stay bounded, preserve arrival order, and keep all weight" {
+    let preview = ScanPreview {}
+    for i in 0..1000u64 {
+        preview_add(mut preview, "dir-${i}", 2u64, 1u64)
+    }
+    preview_add(mut preview, "dir-0", 3u64, 4u64)
+    let snapshot = preview.clone()
+    assert snapshot.entries.len() == PREVIEW_LIMIT + 1u64
+    assert snapshot.entries[0u64].name == "dir-0"
+    assert snapshot.entries[0u64].bytes == 5u64 && snapshot.entries[0u64].files == 5u64
+    assert snapshot.entries[PREVIEW_LIMIT].name == PREVIEW_OVERFLOW_NAME
+    let total_bytes: u64 = 0
+    let total_files: u64 = 0
+    for entry in snapshot.entries {
+        total_bytes += entry.bytes
+        total_files += entry.files
+    }
+    assert total_bytes == 2003u64
+    assert total_files == 1004u64
+    let tree = preview_tree(snapshot, .Bytes)
+    assert tree.total_bytes == 2003u64
+    assert tree.nodes[tree.root].children.len() == PREVIEW_LIMIT + 1u64
+}
+
+test "cancelled scan job clears its preview and never yields an actionable tree" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("dv-cancel")?
+        defer std.test.TempDir.close_quiet(move t)
+        let sub = t.join("sub")?
+        std.sys.Fs.create_dir(sub)?
+        std.sys.write_text(t.join("a.bin")?, "12345")?
+        std.sys.write_text(t.join("sub/b.bin")?, "xyz")?
+        let job = ScanJob.start(t.path(), ScanOptions { apparent: true, one_filesystem: true, dedup_hardlinks: true })
+        let done = ScanJob.step(mut job)
+        assert !done
+        assert !ScanJob.preview(job).entries.is_empty()
+        ScanJob.cancel(mut job)
+        assert ScanJob.is_cancelled(job)
+        assert ScanJob.preview(job).entries.is_empty()
+        assert ScanJob.preview(job).directory.is_empty()
+        assert ScanJob.step(mut job)
+        let tree = ScanJob.into_tree(move job)
+        assert !tree.root_ok
+    }
+}
+
+test "missing root scan job fails cleanly" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let job = ScanJob.start("/definitely/not/here/diskvein-job", ScanOptions.defaults())
+        assert ScanJob.is_failed(job)
+        assert ScanJob.progress(job).errors == 1u64
+        let tree = ScanJob.into_tree(move job)
+        assert !tree.root_ok
+    }
+}
+
+test "incremental scan allocated totals match the parallel scanner" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("dv-job-alloc")?
+        defer std.test.TempDir.close_quiet(move t)
+        let sub = t.join("sub")?
+        std.sys.Fs.create_dir(sub)?
+        std.sys.write_text(t.join("a.bin")?, "some bytes that take a block")?
+        std.sys.write_text(t.join("sub/b.bin")?, "more bytes here")?
+        let opts = ScanOptions.defaults()
+        let job = ScanJob.start(t.path(), opts)
+        let _ = ScanJob.advance(mut job, 0u64)
+        let tree = ScanJob.into_tree(move job)
+        let expected = scan(t.path(), opts)
+        assert tree.root_ok && expected.root_ok
+        assert tree.total_bytes == expected.total_bytes
+        assert tree.total_files == expected.total_files
+    }
+}
