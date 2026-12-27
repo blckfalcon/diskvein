@@ -1,0 +1,80 @@
+namespace diskvein
+
+pub const INSIGHT_LIMIT: u64 = 6u64
+
+priv const MIN_INSIGHT_BYTES: u64 = 67108864u64
+
+@derive(Copy, Eq, Show)
+pub struct Insight {
+    pub node: u64
+    pub bytes: u64
+    pub reason: Reclaim
+}
+
+priv fn topmost_reclaimable(tree: Tree) -> Vec<Insight> {
+    let found: Vec<Insight> = []
+    if tree.root < tree.nodes.len() {
+        for child in tree.nodes[tree.root].children {
+            collect_reclaimable(tree, child, mut found)
+        }
+    }
+    found
+}
+
+priv fn collect_reclaimable(tree: Tree, node: u64, mut found: Vec<Insight>) {
+    if node >= tree.nodes.len() { return }
+    let n = tree.nodes[node]
+    if n.kind != .Dir || n.bytes == 0u64 { return }
+    if n.reclaim is .Some(reason) {
+        found.push(Insight { node, bytes: n.bytes, reason })
+        return
+    }
+    for child in n.children {
+        collect_reclaimable(tree, child, mut found)
+    }
+}
+
+pub fn reclaimable_summary(tree: Tree) -> (u64, u64) {
+    let all = topmost_reclaimable(tree)
+    let bytes: u64 = 0
+    for item in all {
+        bytes = std.u64.saturating_add(bytes, item.bytes)
+    }
+    (bytes, all.len())
+}
+
+pub fn reclaimable_findings(tree: Tree, limit: u64) -> Vec<Insight> {
+    let all = topmost_reclaimable(tree)
+    let ranked: Vec<Insight> = []
+    for item in all {
+        if item.bytes >= MIN_INSIGHT_BYTES { ranked.push(item) }
+    }
+    ranked.sort_by { a, b =>
+        if a.bytes != b.bytes { b.bytes.cmp(a.bytes) }
+        else { a.node.cmp(b.node) }
+    }
+    let out: Vec<Insight> = []
+    let kept = std.num.min<u64>(ranked.len(), limit)
+    for i in 0..kept { out.push(ranked[i]) }
+    out
+}
+
+pub fn largest_folders(tree: Tree, limit: u64) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for i in 0..tree.nodes.len() {
+        if i == tree.root { continue }
+        let n = tree.nodes[i]
+        if n.kind == .Dir && n.bytes > 0u64 { found.push(i) }
+    }
+    found.sort_by { a, b =>
+        let na = tree.nodes[a]
+        let nb = tree.nodes[b]
+        if na.bytes != nb.bytes { nb.bytes.cmp(na.bytes) }
+        else if na.name != nb.name { na.name.cmp(nb.name) }
+        else { a.cmp(b) }
+    }
+    let out: Vec<u64> = []
+    let kept = std.num.min<u64>(found.len(), limit)
+    for i in 0..kept { out.push(found[i]) }
+    out
+}

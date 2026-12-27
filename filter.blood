@@ -1,0 +1,125 @@
+namespace diskvein
+
+@derive(Copy, Eq, Show)
+pub enum Keep {
+    Whole
+    Partial { bytes: u64, files: u64 }
+}
+
+pub struct Matches {
+    pub needle: str
+    pub base: u64
+    pub keep: Map<u64, Keep>
+    pub count: u64
+    pub bytes: u64
+    pub files: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum MatchState {
+    Match
+    Kept
+    Holds
+    Out
+}
+
+pub fn filter_matches(tree: Tree, base: u64, raw: str) -> Option<Matches> {
+    let needle = std.text.lower(std.text.trim(raw))
+    if needle.is_empty() || base >= tree.nodes.len() { return .None }
+    let matches = Matches {
+        needle: needle.clone()
+        base
+        keep: Map.new()
+        count: 0
+        bytes: 0
+        files: 0
+    }
+    let totals = visit_filter(tree, base, needle, mut matches)
+    matches.bytes = totals.0
+    matches.files = totals.1
+    .Some(matches)
+}
+
+priv fn visit_filter(tree: Tree, node: u64, needle: str, mut matches: Matches) -> (u64, u64) {
+    let total_bytes: u64 = 0
+    let total_files: u64 = 0
+    for child in tree.nodes[node].children {
+        let child_node = tree.nodes[child]
+        if contains_ignoring_case(child_node.name, needle) {
+            matches.keep.insert(child, .Whole)
+            matches.count += 1u64
+            total_bytes = std.u64.saturating_add(total_bytes, child_node.bytes)
+            total_files = std.u64.saturating_add(total_files, child_node.files)
+        } else if child_node.kind == .Dir && !child_node.children.is_empty() {
+            let sub = visit_filter(tree, child, needle, mut matches)
+            if sub.0 > 0u64 || sub.1 > 0u64 {
+                matches.keep.insert(child, .Partial { bytes: sub.0, files: sub.1 })
+                total_bytes = std.u64.saturating_add(total_bytes, sub.0)
+                total_files = std.u64.saturating_add(total_files, sub.1)
+            }
+        }
+    }
+    (total_bytes, total_files)
+}
+
+pub fn contains_ignoring_case(haystack: str, lower_needle: str) -> bool {
+    if lower_needle.is_empty() { return true }
+    let h = haystack.len()
+    let n = lower_needle.len()
+    if n > h { return false }
+    let last = h - n
+    let start = 0u64
+    while start <= last {
+        let ok = true
+        let j = 0u64
+        while j < n {
+            if ascii_fold(haystack.byte(start + j)) != lower_needle.byte(j) {
+                ok = false
+                break
+            }
+            j += 1u64
+        }
+        if ok { return true }
+        start += 1u64
+    }
+    false
+}
+
+priv fn ascii_fold(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+pub fn node_match_state(tree: Tree, filter: Option<Matches>, node: u64) -> MatchState {
+    match filter {
+        .None => MatchState.Kept
+        .Some(matches) => match_state(tree, matches, node)
+    }
+}
+
+pub fn match_state(tree: Tree, matches: Matches, node: u64) -> MatchState {
+    if node >= tree.nodes.len() { return .Out }
+    if matches.keep.lookup(node) is .Some(k) {
+        match k {
+            .Whole => return .Match
+            .Partial { .. } => return .Holds
+        }
+    }
+    if node == matches.base {
+        if matches.count > 0u64 || matches.bytes > 0u64 || matches.files > 0u64 {
+            return .Holds
+        }
+        return .Out
+    }
+    let cur = tree.nodes[node].parent
+    while cur != NO_NODE && cur < tree.nodes.len() {
+        if cur == matches.base { return .Out }
+        if matches.keep.lookup(cur) is .Some(k) {
+            match k {
+                .Whole => return .Kept
+                .Partial { .. } => return .Out
+            }
+        }
+        cur = tree.nodes[cur].parent
+    }
+    .Kept
+}

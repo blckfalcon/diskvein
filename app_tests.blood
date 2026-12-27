@@ -44,10 +44,10 @@ test "draw rebuilds tiles when the window is resized" {
 priv fn nested_state() -> State {
     let nodes: Vec<Node> = [
         Node { name: "/sample", kind: .Dir, bytes: 150, files: 3, children: [1, 4], category: .Other },
-        Node { name: "sub", kind: .Dir, bytes: 120, files: 2, children: [2, 3], category: .Code },
-        Node { name: "deep.txt", kind: .File, bytes: 100, files: 1, children: [], category: .Code },
-        Node { name: "small.txt", kind: .File, bytes: 20, files: 1, children: [], category: .Other },
-        Node { name: "top.txt", kind: .File, bytes: 30, files: 1, children: [], category: .Other },
+        Node { name: "sub", kind: .Dir, bytes: 120, files: 2, children: [2, 3], category: .Code, parent: 0 },
+        Node { name: "deep.txt", kind: .File, bytes: 100, files: 1, children: [], category: .Code, parent: 1 },
+        Node { name: "small.txt", kind: .File, bytes: 20, files: 1, children: [], category: .Other, parent: 1 },
+        Node { name: "top.txt", kind: .File, bytes: 30, files: 1, children: [], category: .Other, parent: 0 },
     ]
     State {
         path: "/sample"
@@ -930,5 +930,130 @@ test "reclaimable tiles draw a hatch canvas" {
         let _ = base_w.step_with(nested_state(), mut ui.FakeShell {}, ui.OutlineText {}, draw)
         assert w.slab.v.decl.canvases.len() > base_w.slab.v.decl.canvases.len()
         let _ = reclaimed
+    }
+}
+
+test "search bar filters live, keeps ancestor context and clears with escape" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
+        let s = nested_state()
+        let w = ui.Scene.open<Msg>(128, 800.0, 600.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(s, mut sh, text, draw)
+        let stack = w.rect_of(ui.key("root").child("main").child("mosaic")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        let area = Rect { x: 0.0, y: 0.0, w: stack.w, h: stack.h }
+        let before = layout(s.tree, view_root_of(s), area, LayoutOptions {})
+
+        let field = ui.key("root").child("search").child("filter_query")
+        w.input_with(mut s, .Focus { id: field }, draw, scene_on)
+        let _ = w.edit_field_with(mut s, field, ui.FieldChange {
+            operation: .Type
+            text: "deep"
+            selection: ui.FieldSelection { anchor: 0u64, caret: 0u64 }
+        }, draw, scene_on)
+        assert s.filter_query == "deep"
+        assert filter_summary(s.filter).contains("1 match")
+        assert filter_summary(s.filter).contains(human_bytes(100))
+        if s.filter is .Some(m) {
+            assert m.count == 1u64 && m.bytes == 100u64 && m.files == 1u64
+        } else {
+            assert false
+        }
+
+        // The layout and ancestor sizes stay exactly as they were.
+        let after = layout(s.tree, view_root_of(s), area, LayoutOptions {})
+        assert before.len() == after.len()
+        for i in 0..before.len() {
+            assert before[i].node == after[i].node
+            assert before[i].rect.x == after[i].rect.x && before[i].rect.y == after[i].rect.y
+            assert before[i].rect.w == after[i].rect.w && before[i].rect.h == after[i].rect.h
+        }
+        assert node_match_state(s.tree, s.filter, 2u64) is .Match
+        assert node_match_state(s.tree, s.filter, 1u64) is .Holds
+        assert node_match_state(s.tree, s.filter, 3u64) is .Out
+        assert node_match_state(s.tree, s.filter, 4u64) is .Out
+        assert s.tree.nodes[1u64].bytes == 120u64
+        assert details_text(s.tree, 1u64).contains(human_bytes(120))
+
+        let _ = w.step_with(s, mut sh, text, draw)
+        assert w.a11y.speak(ui.key("root").child("search").child("search_summary")).contains("1 match")
+        ui.dispatch_with(mut w, mut s, .Escape, draw, scene_on)
+        assert s.filter_query.is_empty()
+        assert s.filter is .None
+        assert s.view_root == 0u64
+    }
+}
+
+priv fn large_insight_state() -> State {
+    let gib: u64 = 1073741824u64
+    let half: u64 = 536870912u64
+    let nodes: Vec<Node> = [
+        Node { name: "/sample", kind: .Dir, bytes: 4u64 * gib + 2u64 * gib + half, files: 5, children: [1, 2, 3], category: .Other },
+        Node { name: ".cache", kind: .Dir, bytes: 4u64 * gib, files: 2, children: [4], category: .Cache, reclaim: .Some(.Regenerable) },
+        Node { name: "src", kind: .Dir, bytes: 2u64 * gib, files: 2, children: [5, 6], category: .Code },
+        Node { name: "docs", kind: .Dir, bytes: half, files: 1, children: [7], category: .Documents },
+        Node { name: "blob", kind: .File, bytes: 4u64 * gib, files: 2, children: [], category: .Cache, reclaim: .Some(.Regenerable) },
+        Node { name: "target", kind: .Dir, bytes: gib, files: 1, children: [8], category: .Code, reclaim: .Some(.BuildOutput) },
+        Node { name: "main.rs", kind: .File, bytes: gib, files: 1, children: [], category: .Code },
+        Node { name: "tax.pdf", kind: .File, bytes: half, files: 1, children: [], category: .Documents },
+        Node { name: "out.o", kind: .File, bytes: gib, files: 1, children: [], category: .Code, reclaim: .Some(.BuildOutput) },
+    ]
+    State {
+        path: "/sample"
+        tree: Tree {
+            nodes
+            root: 0
+            path: "/sample"
+            total_bytes: 4u64 * gib + 2u64 * gib + half
+            total_files: 5
+            unreadable: 0
+            root_ok: true
+        }
+        view_root: 0
+    }
+}
+
+test "insights panel lists reclaimable summary and largest folders with traced totals" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
+        let s = large_insight_state()
+        let w = ui.Scene.open<Msg>(128, 1100.0, 600.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(s, mut sh, text, draw)
+        assert w.a11y.speak(ui.key("root").child("options").child("opt_insights")).contains("Worth a look")
+
+        let gib: u64 = 1073741824u64
+        ui.dispatch_with(mut w, mut s, .ToggleInsights, draw, scene_on)
+        assert s.insights_open
+        assert s.reclaim_bytes == 5u64 * gib && s.reclaim_count == 2u64
+        assert s.insights.len() == 2u64
+        assert s.insights[0u64].node == 1u64 && s.insights[0u64].bytes == 4u64 * gib
+        assert s.insights[1u64].node == 5u64 && s.insights[1u64].bytes == gib
+        assert s.reclaim_bytes <= s.tree.total_bytes
+        let mark = mark_node(s.tree, s.insights[0u64].node, true) ?? Mark { path: "", bytes: 0, files: 0, is_dir: false }
+        assert mark.bytes == s.insights[0u64].bytes
+        assert mark.files == s.tree.nodes[1u64].files
+        assert s.top_folders.len() == 4u64
+        assert s.top_folders[0u64] == 1u64 && s.top_folders[1u64] == 2u64
+        assert s.top_folders[2u64] == 5u64 && s.top_folders[3u64] == 3u64
+
+        let _ = w.step_with(s, mut sh, text, draw)
+        let panel = ui.key("root").child("main").child("insights_panel")
+        let summary = w.a11y.speak(panel.child("reclaim_summary"))
+        assert summary.contains(human_bytes(5u64 * gib))
+        assert summary.contains("2 folders")
+        let first = w.a11y.speak(panel.child("insight_0"))
+        assert first.contains(".cache")
+        assert first.contains(human_bytes(4u64 * gib))
+        assert first.contains("regenerable")
+        let top = w.a11y.speak(panel.child("largest_0"))
+        assert top.contains(".cache") && top.contains(human_bytes(4u64 * gib))
+        let top_second = w.a11y.speak(panel.child("largest_1"))
+        assert top_second.contains("src") && top_second.contains(human_bytes(2u64 * gib))
+
+        ui.dispatch_with(mut w, mut s, .CloseInsights, draw, scene_on)
+        assert !s.insights_open
     }
 }

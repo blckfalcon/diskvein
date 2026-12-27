@@ -1,0 +1,142 @@
+namespace diskvein
+
+priv fn filt_add_node(mut nodes: Vec<Node>, move node: Node) -> u64 {
+    let id = nodes.len()
+    nodes.push(node)
+    id
+}
+
+priv fn filt_add_dir(mut nodes: Vec<Node>, name: str, bytes: u64, files: u64) -> u64 {
+    filt_add_node(mut nodes, Node {
+        name: name.clone()
+        kind: .Dir
+        bytes
+        files
+        children: []
+        category: .Other
+    })
+}
+
+priv fn filt_add_file(mut nodes: Vec<Node>, name: str, bytes: u64, files: u64) -> u64 {
+    filt_add_node(mut nodes, Node {
+        name: name.clone()
+        kind: .File
+        bytes
+        files
+        children: []
+        category: .Other
+    })
+}
+
+priv fn sample_filter_tree() -> Tree {
+    let nodes: Vec<Node> = []
+    let root = filt_add_dir(mut nodes, "root", 123u64, 5u64)
+    let src = filt_add_dir(mut nodes, "src", 15u64, 2u64)
+    let apps = filt_add_dir(mut nodes, "apps", 107u64, 2u64)
+    let readme = filt_add_file(mut nodes, "readme", 1u64, 1u64)
+    let app = filt_add_dir(mut nodes, "App", 10u64, 1u64)
+    let notes = filt_add_file(mut nodes, "notes", 5u64, 1u64)
+    let main = filt_add_file(mut nodes, "main.rs", 10u64, 1u64)
+    let x = filt_add_file(mut nodes, "x", 100u64, 1u64)
+    let apple = filt_add_dir(mut nodes, "apple", 7u64, 1u64)
+    let y = filt_add_file(mut nodes, "y", 7u64, 1u64)
+
+    nodes[root].children = [src, apps, readme]
+    nodes[src].children = [app, notes]
+    nodes[apps].children = [x, apple]
+    nodes[app].children = [main]
+    nodes[apple].children = [y]
+    nodes[root].parent = NO_NODE
+    nodes[src].parent = root
+    nodes[apps].parent = root
+    nodes[readme].parent = root
+    nodes[app].parent = src
+    nodes[notes].parent = src
+    nodes[main].parent = app
+    nodes[x].parent = apps
+    nodes[apple].parent = apps
+    nodes[y].parent = apple
+
+    Tree {
+        nodes
+        root
+        path: "/root"
+        total_bytes: 123u64
+        total_files: 5u64
+        unreadable: 0
+        root_ok: true
+    }
+}
+
+test "matches are kept whole and ancestors hold the matched size" {
+    let tree = sample_filter_tree()
+    let matches = filter_matches(tree, tree.root, "APP") ?? Matches {
+        needle: ""
+        base: 0
+        keep: Map.new()
+        count: 0
+        bytes: 0
+        files: 0
+    }
+    assert matches.count == 2u64
+    assert matches.bytes == 117u64
+    assert matches.files == 3u64
+    assert match_state(tree, matches, 2u64) is .Match
+    assert match_state(tree, matches, 7u64) is .Kept
+    assert match_state(tree, matches, 8u64) is .Kept
+    assert match_state(tree, matches, 1u64) is .Holds
+    assert match_state(tree, matches, 5u64) is .Out
+    assert match_state(tree, matches, 3u64) is .Out
+    assert match_state(tree, matches, 0u64) is .Holds
+    match matches.keep.lookup(1u64) {
+        .Some(.Partial { bytes, files }) => {
+            assert bytes == 10u64 && files == 1u64
+        }
+        _ => assert false
+    }
+}
+
+test "a search below the root leaves outside folders whole" {
+    let tree = sample_filter_tree()
+    let src = 1u64
+    let matches = filter_matches(tree, src, "main") ?? Matches {
+        needle: ""
+        base: 0
+        keep: Map.new()
+        count: 0
+        bytes: 0
+        files: 0
+    }
+    assert matches.count == 1u64
+    assert matches.bytes == 10u64
+    assert matches.files == 1u64
+    assert match_state(tree, matches, 6u64) is .Match
+    assert match_state(tree, matches, src) is .Holds
+    assert match_state(tree, matches, 5u64) is .Out
+    assert match_state(tree, matches, 2u64) is .Kept
+    assert match_state(tree, matches, 3u64) is .Kept
+}
+
+test "empty needles do not filter and misses dim everything" {
+    let tree = sample_filter_tree()
+    assert filter_matches(tree, tree.root, "  ") is .None
+    let none = filter_matches(tree, tree.root, "zzz") ?? Matches {
+        needle: ""
+        base: 0
+        keep: Map.new()
+        count: 0
+        bytes: 0
+        files: 0
+    }
+    assert none.count == 0u64
+    assert none.bytes == 0u64
+    assert match_state(tree, none, tree.root) is .Out
+    assert match_state(tree, none, 2u64) is .Out
+}
+
+test "case is ignored without allocating a lowercased haystack" {
+    assert contains_ignoring_case("Cargo.TOML", "toml")
+    assert contains_ignoring_case("App", "a")
+    assert !contains_ignoring_case("ab", "abc")
+    assert contains_ignoring_case("x", "")
+}
