@@ -157,7 +157,7 @@ test "wheel-drag pans from press origin and zoom keys scale and reset the view" 
         mods: ui.Mods {}
         time_ns: 0u64
     }
-    let start_reply = input_reply_pointer(tiles.view_of(), down, .None, zoomed, area, false)
+    let start_reply = input_reply_pointer(tiles.view_of(), down, .None, zoomed, area, .Idle)
     let start_ok = match start_reply {
         .Send(.PanStart { x, y, view }) => x == 120.0 && y == 90.0 && view == zoomed
         _ => false
@@ -171,7 +171,7 @@ test "wheel-drag pans from press origin and zoom keys scale and reset the view" 
         mods: ui.Mods {}
         time_ns: 0u64
     }
-    let move_reply = input_reply_pointer(tiles.view_of(), moved, .None, zoomed, area, true)
+    let move_reply = input_reply_pointer(tiles.view_of(), moved, .None, zoomed, area, .Dragging { start_x: 120.0, start_y: 90.0, start_view: zoomed })
     let move_ok = match move_reply {
         .Send(.PanMove { x, y, area: panel }) => x == 180.0 && y == 150.0 && panel == area
         _ => false
@@ -185,7 +185,7 @@ test "wheel-drag pans from press origin and zoom keys scale and reset the view" 
         mods: ui.Mods {}
         time_ns: 0u64
     }
-    assert input_reply_pointer(tiles.view_of(), up, .None, zoomed, area, true) is .Send(.PanEnd)
+    assert input_reply_pointer(tiles.view_of(), up, .None, zoomed, area, .Dragging { start_x: 120.0, start_y: 90.0, start_view: zoomed }) is .Send(.PanEnd)
     let cancel = ui.InputEvent {
         kind: .Cancel
         x: 0.0
@@ -194,7 +194,7 @@ test "wheel-drag pans from press origin and zoom keys scale and reset the view" 
         mods: ui.Mods {}
         time_ns: 0u64
     }
-    assert input_reply_pointer(tiles.view_of(), cancel, .None, zoomed, area, true) is .Send(.PanCancel)
+    assert input_reply_pointer(tiles.view_of(), cancel, .None, zoomed, area, .Dragging { start_x: 120.0, start_y: 90.0, start_view: zoomed }) is .Send(.PanCancel)
 
     let wheel = ui.InputEvent {
         kind: .Wheel { dx: 0.0, dy: 30.0, precise: false }
@@ -212,12 +212,12 @@ test "wheel-drag pans from press origin and zoom keys scale and reset the view" 
     assert wheel_ok
 
     ui.dispatch_with(mut w, mut s, .PanStart { x: 100.0, y: 80.0, view: zoomed }, draw, scene_on)
-    assert s.panning
+    assert s.pan is .Dragging { .. }
     ui.dispatch_with(mut w, mut s, .PanMove { x: 160.0, y: 140.0, area }, draw, scene_on)
     assert std.f32.abs(s.view.origin_x - (zoomed.origin_x - 30.0)) < 0.01
     assert std.f32.abs(s.view.origin_y - (zoomed.origin_y - 30.0)) < 0.01
     ui.dispatch_with(mut w, mut s, .PanEnd, draw, scene_on)
-    assert !s.panning
+    assert s.pan is .Idle
 
     for i in 0..12u64 {
         w.input_with(mut s, .Key { key: .Char { ch: 61u32 } }, draw, scene_on)
@@ -745,7 +745,7 @@ test "review panel lists marks, totals, free projection, and clear-all" {
         let text = ui.OutlineText {}
         s.marks.push(Mark { path: "/sample/sub/deep.txt", bytes: 100, files: 1, is_dir: false, on_volume: true })
         s.marks.push(Mark { path: "/sample/top.txt", bytes: 30, files: 1, is_dir: false, on_volume: false })
-        s.free_bytes = .Some(1000u64)
+        s.space = .FreeOnly { free: 1000u64, after_removal: .None }
         let _ = w.step_with(s, mut sh, text, draw)
         w.input_with(mut s, .Key { key: .Char { ch: 99u32 } }, draw, scene_on)
         assert !s.review.is_closed()
@@ -777,11 +777,11 @@ test "review panel lists marks, totals, free projection, and clear-all" {
 test "space meter shows breakdown and excludes foreign marks from projections" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
         let s = nested_state()
-        s.space = .Some(SpaceInfo { total: 1000, free: 400, available: 350 })
-        s.free_bytes = .Some(350u64)
+        let info = SpaceInfo { total: 1000, free: 400, available: 350 }
+        s.space = .Measured { info, after_removal: .None }
         s.marks.push(Mark { path: "/sample/sub/deep.txt", bytes: 100, files: 1, is_dir: false, on_volume: true })
         s.marks.push(Mark { path: "/sample/top.txt", bytes: 30, files: 1, is_dir: false, on_volume: false })
-        let summary = space_summary(s.space ?? SpaceInfo { total: 0, free: 0, available: 0 }, s.marks)
+        let summary = space_summary(info, s.marks)
         assert summary.contains("${human_bytes(1000)} capacity")
         assert summary.contains("${human_bytes(600)} used")
         assert summary.contains("${human_bytes(350)} free")
@@ -837,7 +837,7 @@ test "location picker draws Home first and accepts a folder path" {
         let _ = w.step_with(s, mut sh, text, draw)
 
         w.input_with(mut s, .Key { key: .Char { ch: 118u32 } }, draw, scene_on)
-        assert s.location_open
+        assert s.location is .Open { .. }
         let _ = w.step_with(s, mut sh, text, draw)
         let panel = ui.key("root").child("main").child("location_panel")
         assert w.a11y.speak(panel.child("location_title")).contains("Open location")
@@ -845,8 +845,12 @@ test "location picker draws Home first and accepts a folder path" {
 
         ui.dispatch_with(mut w, mut s, .LocationPath { value: "relative/path" }, draw, scene_on)
         ui.dispatch_with(mut w, mut s, .SubmitLocation, draw, scene_on)
-        assert s.location_open
-        assert !s.location_error.is_empty()
+        assert s.location is .Open { .. }
+        let location_error: Option<str> = match s.location {
+            .Open { error, .. } => error
+            .Closed => .None
+        }
+        assert location_error is .Some(_)
         assert s.path == root_a && s.marks.len() == 1u64
 
         let field = panel.child("location_actions").child("location_path")
@@ -854,11 +858,15 @@ test "location picker draws Home first and accepts a folder path" {
         w.input_with(mut s, .Focus { id: field }, draw, scene_on)
         let _ = w.step_with(s, mut sh, text, draw)
         w.input_with(mut s, .Commit { text: root_b.clone(), composed: false }, draw, scene_on)
-        assert s.location_path == root_b
+        let location_path = match s.location {
+            .Open { path, .. } => path.clone()
+            .Closed => ""
+        }
+        assert location_path == root_b
         ui.dispatch_with(mut w, mut s, .SubmitLocation, draw, scene_on)
 
         let want = std.path.resolve(root_b) ?? root_b.clone()
-        assert !s.location_open
+        assert s.location is .Closed
         assert s.path == want
         assert s.tree.path == want
         assert resolve_path(s.tree, std.path.join(root_b, "keep.txt")) is .Some(_)
@@ -868,8 +876,13 @@ test "location picker draws Home first and accepts a folder path" {
         assert s.view_root == s.tree.root
         assert s.review.is_closed()
         assert s.last_removed == 0u64
-        assert s.free_after is .None
-        assert s.space is .Some(_)
+        let no_after = match s.space {
+            .Unmeasured => true
+            .FreeOnly { after_removal, .. } => after_removal is .None
+            .Measured { after_removal, .. } => after_removal is .None
+        }
+        assert no_after
+        assert s.space is .Measured { .. }
         assert s.notice.contains("opened")
         let _ = w.step_with(s, mut sh, text, draw)
         let trail = breadcrumb_trail(s)
@@ -898,7 +911,7 @@ test "option buttons stay clickable and labelled with a hotkey hint" {
         let _ = w.step_with(s, mut sh, text, draw)
         w.input_with(mut s, .Down { x, y }, draw, scene_on)
         w.input_with(mut s, .Up { x, y }, draw, scene_on)
-        assert s.options.metric is .Files
+        assert s.mode is .Files && s.tree.metric is .Files
     }
 }
 
@@ -917,12 +930,12 @@ test "location button toggles the picker with pointer clicks" {
         let _ = w.step_with(s, mut sh, text, draw)
         w.input_with(mut s, .Down { x, y }, draw, scene_on)
         w.input_with(mut s, .Up { x, y }, draw, scene_on)
-        assert s.location_open
+        assert s.location is .Open { .. }
         let _ = w.step_with(s, mut sh, text, draw)
         w.input_with(mut s, .Move { x, y }, draw, scene_on)
         w.input_with(mut s, .Down { x, y }, draw, scene_on)
         w.input_with(mut s, .Up { x, y }, draw, scene_on)
-        assert !s.location_open
+        assert s.location is .Closed
     }
 }
 
@@ -938,8 +951,12 @@ test "Enter on the location picker opens the highlighted default Home row" {
         let tree_a = scan(root_a, ScanOptions { apparent: true, one_filesystem: true, dedup_hardlinks: true })
         let s = State { path: root_a.clone(), tree: tree_a, view_root: 0 }
         s.marks.push(Mark { path: root_a.clone(), bytes: 1, files: 0, is_dir: true, on_volume: true })
-        s.location_open = true
-        s.volumes = [Volume { point: root_b.clone(), device: "Home directory", space: .None }]
+        s.location = .Open {
+            path: ""
+            error: .None
+            volumes: [Volume { point: root_b.clone(), device: "Home directory", space: .None }]
+            highlight: 0
+        }
         let w = ui.Scene.open<Msg>(128, 800.0, 600.0)
         w.prefer(.Instant)
         let sh = ui.FakeShell {}
@@ -951,10 +968,23 @@ test "Enter on the location picker opens the highlighted default Home row" {
         ui.dispatch_with(mut w, mut s, .Activate, draw, scene_on)
         let want = std.path.resolve(root_b) ?? root_b.clone()
         assert s.path == want
-        assert !s.location_open
+        assert s.location is .Closed
         assert s.marks.is_empty()
         assert s.selected is .None
         assert resolve_path(s.tree, std.path.join(root_b, "file.txt")) is .Some(_)
+    }
+}
+
+test "failed open while picker is closed reports a notice and stays closed" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
+        let t = std.test.TempDir.with_prefix("dv-open-fail")?
+        defer std.test.TempDir.close_quiet(move t)
+        let missing = t.join("missing")?
+        let s = nested_state()
+        let ok = open_location_path(mut s, missing)
+        assert !ok
+        assert s.location is .Closed
+        assert s.notice.contains("cannot open")
     }
 }
 
@@ -1019,18 +1049,18 @@ test "option toggles reproject without rescanning and preserve view, marks, and 
         assert visible_nodes(s.tree, s.tree.root)[0] == big_id
 
         w.input_with(mut s, .Key { key: .Char { ch: 100u32 } }, draw, scene_on)
-        assert !s.options.apparent
+        assert !s.tree.apparent
         assert s.tree.total_bytes != 68u64
         let view_path = node_path(s.tree, s.view_root) ?? ""
         assert view_path == many
         assert (s.selected ?? NO_NODE) == selected_id
         assert resolve_path(s.tree, added_path) is .None
         w.input_with(mut s, .Key { key: .Char { ch: 100u32 } }, draw, scene_on)
-        assert s.options.apparent
+        assert s.tree.apparent
         assert s.tree.total_bytes == 68u64
 
         ui.dispatch_with(mut w, mut s, .ToggleHidden, draw, scene_on)
-        assert !s.options.include_hidden
+        assert !s.tree.include_hidden
         assert s.tree.total_bytes == 58u64 && s.tree.total_files == 8u64
         assert !node_visible(s.tree, hidden_id)
         assert s.tree.nodes[hidden_id].bytes == 0
@@ -1040,12 +1070,12 @@ test "option toggles reproject without rescanning and preserve view, marks, and 
         assert (s.selected ?? NO_NODE) == selected_id
         assert resolve_path(s.tree, added_path) is .None
         ui.dispatch_with(mut w, mut s, .ToggleHidden, draw, scene_on)
-        assert s.options.include_hidden
+        assert s.tree.include_hidden
         assert s.tree.total_bytes == 68u64 && s.tree.total_files == 9u64
         assert s.marks.len() == 1u64
 
         ui.dispatch_with(mut w, mut s, .ToggleMetric, draw, scene_on)
-        assert s.options.metric is .Files
+        assert s.mode is .Files && s.tree.metric is .Files
         assert s.tree.total_bytes == 68u64 && s.tree.total_files == 9u64
         assert visible_nodes(s.tree, s.tree.root)[0] == many_id
         assert details_text(s.tree, many_id).contains("5 files")
@@ -1054,14 +1084,14 @@ test "option toggles reproject without rescanning and preserve view, marks, and 
         assert view_path == many
         assert (s.selected ?? NO_NODE) == selected_id
         ui.dispatch_with(mut w, mut s, .ToggleMetric, draw, scene_on)
-        assert s.options.metric is .Bytes
+        assert s.mode is .Bytes && s.tree.metric is .Bytes
         assert visible_nodes(s.tree, s.tree.root)[0] == big_id
 
         ui.dispatch_with(mut w, mut s, .ToggleHardlinks, draw, scene_on)
-        assert !s.options.dedup_hardlinks
+        assert !s.tree.dedup_hardlinks
         assert s.tree.total_bytes == 71u64 && s.tree.total_files == 9u64
         ui.dispatch_with(mut w, mut s, .ToggleHardlinks, draw, scene_on)
-        assert s.options.dedup_hardlinks
+        assert s.tree.dedup_hardlinks
         assert s.tree.total_bytes == 68u64 && s.tree.total_files == 9u64
         assert resolve_path(s.tree, added_path) is .None
 
@@ -1100,7 +1130,9 @@ test "permanent removal needs confirmation, removes only marks, and re-measures 
         let target = mark_node(s.tree, node, true) ?? Mark { path: "", bytes: 0, files: 0, is_dir: false }
         s.marks.push(target)
         s.review = .Choosing { mode: .Permanent }
-        s.free_bytes = measure_free_space(s.path)
+        if measure_free_space(s.path) is .Some(free) {
+            s.space = .FreeOnly { free, after_removal: .None }
+        }
 
         let w = ui.Scene.open<Msg>(128, 800.0, 600.0)
         w.prefer(.Instant)
@@ -1123,7 +1155,12 @@ test "permanent removal needs confirmation, removes only marks, and re-measures 
         assert s.review.is_closed()
         assert !(std.sys.Fs.exists(doomed) ?? true)
         assert (std.sys.Fs.exists(keep) ?? false)
-        assert s.free_after is .Some(_)
+        let has_after = match s.space {
+            .Unmeasured => false
+            .FreeOnly { after_removal, .. } => after_removal is .Some(_)
+            .Measured { after_removal, .. } => after_removal is .Some(_)
+        }
+        assert has_after
         assert resolve_path(s.tree, doomed) is .None
         assert resolve_path(s.tree, keep) is .Some(_)
         assert s.marks.is_empty()
@@ -1179,7 +1216,7 @@ test "legend lists each category once and switches to age buckets" {
         assert w.slab.v.decl.paints.len() == 6u64
 
         let aged = nested_state()
-        aged.age_mode = true
+        aged.mode = .Age
         aged.now_sec = 1000000000i64
         let wa = ui.Scene.open<Msg>(128, 1100.0, 600.0)
         wa.prefer(.Instant)
@@ -1201,16 +1238,16 @@ test "age mode keeps byte ranking and fades with modification time" {
         let sh = ui.FakeShell {}
         let _ = w.step_with(st, mut sh, ui.OutlineText {}, draw)
         ui.dispatch_with(mut w, mut st, .ToggleMetric, draw, scene_on)
-        assert st.options.metric is .Files
+        assert st.mode is .Files && st.tree.metric is .Files
         ui.dispatch_with(mut w, mut st, .ToggleAge, draw, scene_on)
-        assert st.age_mode
-        assert st.options.metric is .Bytes
+        assert st.mode is .Age
+        assert st.tree.metric is .Bytes
         let _ = w.step_with(st, mut sh, ui.OutlineText {}, draw)
         assert w.slab.v.decl.paints.len() == 4u64
         ui.dispatch_with(mut w, mut st, .ToggleAge, draw, scene_on)
-        assert !st.age_mode
+        assert st.mode is .Bytes
         ui.dispatch_with(mut w, mut st, .ToggleMetric, draw, scene_on)
-        assert st.options.metric is .Files
+        assert st.mode is .Files
     }
 }
 
@@ -1259,13 +1296,18 @@ test "search bar filters live, keeps ancestor context and clears with escape" {
             text: "deep"
             selection: ui.FieldSelection { anchor: 0u64, caret: 0u64 }
         }, draw, scene_on)
-        assert s.filter_query == "deep"
+        let query = match s.filter {
+            .Off { query } => query.clone()
+            .Active { query, .. } => query.clone()
+        }
+        assert query == "deep"
         assert filter_summary(s.filter).contains("1 match")
         assert filter_summary(s.filter).contains(human_bytes(100))
-        if s.filter is .Some(m) {
-            assert m.count == 1u64 && m.bytes == 100u64 && m.files == 1u64
-        } else {
-            assert false
+        match s.filter {
+            .Active { matches, .. } => {
+                assert matches.count == 1u64 && matches.bytes == 100u64 && matches.files == 1u64
+            }
+            .Off { .. } => assert false
         }
 
         let after = layout(s.tree, view_root_of(s), area, LayoutOptions {})
@@ -1285,8 +1327,11 @@ test "search bar filters live, keeps ancestor context and clears with escape" {
         let _ = w.step_with(s, mut sh, text, draw)
         assert w.a11y.speak(ui.key("root").child("search").child("search_summary")).contains("1 match")
         ui.dispatch_with(mut w, mut s, .Escape, draw, scene_on)
-        assert s.filter_query.is_empty()
-        assert s.filter is .None
+        let cleared = match s.filter {
+            .Off { query } => query.is_empty()
+            .Active { .. } => false
+        }
+        assert cleared
         assert s.view_root == 0u64
     }
 }
@@ -1332,18 +1377,21 @@ test "insights panel lists reclaimable summary and largest folders with traced t
 
         let gib: u64 = 1073741824u64
         ui.dispatch_with(mut w, mut s, .ToggleInsights, draw, scene_on)
-        assert s.insights_open
-        assert s.reclaim_bytes == 5u64 * gib && s.reclaim_count == 2u64
-        assert s.insights.len() == 2u64
-        assert s.insights[0u64].node == 1u64 && s.insights[0u64].bytes == 4u64 * gib
-        assert s.insights[1u64].node == 5u64 && s.insights[1u64].bytes == gib
-        assert s.reclaim_bytes <= s.tree.total_bytes
-        let mark = mark_node(s.tree, s.insights[0u64].node, true) ?? Mark { path: "", bytes: 0, files: 0, is_dir: false }
-        assert mark.bytes == s.insights[0u64].bytes
-        assert mark.files == s.tree.nodes[1u64].files
-        assert s.top_folders.len() == 4u64
-        assert s.top_folders[0u64] == 1u64 && s.top_folders[1u64] == 2u64
-        assert s.top_folders[2u64] == 5u64 && s.top_folders[3u64] == 3u64
+        if s.insights is .Open { findings, top_folders, reclaim_bytes, reclaim_count } {
+            assert reclaim_bytes == 5u64 * gib && reclaim_count == 2u64
+            assert findings.len() == 2u64
+            assert findings[0u64].node == 1u64 && findings[0u64].bytes == 4u64 * gib
+            assert findings[1u64].node == 5u64 && findings[1u64].bytes == gib
+            assert reclaim_bytes <= s.tree.total_bytes
+            let mark = mark_node(s.tree, findings[0u64].node, true) ?? Mark { path: "", bytes: 0, files: 0, is_dir: false }
+            assert mark.bytes == findings[0u64].bytes
+            assert mark.files == s.tree.nodes[1u64].files
+            assert top_folders.len() == 4u64
+            assert top_folders[0u64] == 1u64 && top_folders[1u64] == 2u64
+            assert top_folders[2u64] == 5u64 && top_folders[3u64] == 3u64
+        } else {
+            assert false
+        }
 
         let _ = w.step_with(s, mut sh, text, draw)
         let panel = ui.key("root").child("main").child("insights_panel")
@@ -1360,7 +1408,7 @@ test "insights panel lists reclaimable summary and largest folders with traced t
         assert top_second.contains("src") && top_second.contains(human_bytes(2u64 * gib))
 
         ui.dispatch_with(mut w, mut s, .CloseInsights, draw, scene_on)
-        assert !s.insights_open
+        assert s.insights is .Closed
     }
 }
 

@@ -15,6 +15,15 @@ pub struct Matches {
     pub files: u64
 }
 
+pub enum FilterState {
+    Off { query: str }
+    Active { query: str, matches: Matches }
+}
+
+impl std.Default for FilterState {
+    fn default() -> FilterState { .Off { query: "" } }
+}
+
 @derive(Copy, Eq, Show)
 pub enum MatchState {
     Match
@@ -89,10 +98,10 @@ priv fn ascii_fold(c: u8) -> u8 {
     if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
 }
 
-pub fn node_match_state(tree: Tree, filter: Option<Matches>, node: u64) -> MatchState {
+pub fn node_match_state(tree: Tree, filter: FilterState, node: u64) -> MatchState {
     match filter {
-        .None => MatchState.Kept
-        .Some(matches) => match_state(tree, matches, node)
+        .Off { .. } => MatchState.Kept
+        .Active { matches, .. } => match_state(tree, matches, node)
     }
 }
 

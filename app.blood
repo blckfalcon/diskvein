@@ -168,6 +168,76 @@ pub fn Review.is_closed(r: Review) -> bool {
     }
 }
 
+@derive(Copy, Eq, Show)
+pub enum DisplayMode {
+    Bytes
+    Files
+    Age
+}
+
+pub fn DisplayMode.metric(mode: DisplayMode) -> Metric {
+    match mode {
+        .Files => .Files
+        .Bytes | .Age => .Bytes
+    }
+}
+
+pub fn DisplayMode.toggled(mode: DisplayMode) -> DisplayMode {
+    match mode {
+        .Bytes | .Age => .Files
+        .Files => .Bytes
+    }
+}
+
+pub enum LocationState {
+    Closed
+    Open {
+        path: str = ""
+        error: Option<str> = .None
+        volumes: Vec<Volume> = []
+        highlight: u64 = 0
+    }
+}
+
+impl std.Default for LocationState {
+    fn default() -> LocationState { .Closed }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SpaceState {
+    Unmeasured
+    FreeOnly { free: u64, after_removal: Option<u64> = .None }
+    Measured { info: SpaceInfo, after_removal: Option<u64> = .None }
+}
+
+impl std.Default for SpaceState {
+    fn default() -> SpaceState { .Unmeasured }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PanState {
+    Idle
+    Dragging { start_x: f32, start_y: f32, start_view: View }
+}
+
+impl std.Default for PanState {
+    fn default() -> PanState { .Idle }
+}
+
+pub enum InsightsState {
+    Closed
+    Open {
+        findings: Vec<Insight>
+        top_folders: Vec<u64>
+        reclaim_bytes: u64
+        reclaim_count: u64
+    }
+}
+
+impl std.Default for InsightsState {
+    fn default() -> InsightsState { .Closed }
+}
+
 pub struct State {
     pub path: str
     pub tree: Tree
@@ -178,32 +248,18 @@ pub struct State {
     pub notice: str = ""
     pub marks: Vec<Mark> = []
     pub review: Review = .Closed
-    pub space: Option<SpaceInfo> = .None
-    pub free_bytes: Option<u64> = .None
-    pub free_after: Option<u64> = .None
+    pub space: SpaceState = .Unmeasured
     pub last_removed: u64 = 0
-    pub options: ScanOptions = ScanOptions { apparent: false, one_filesystem: true, dedup_hardlinks: true }
-    pub location_open: bool = false
-    pub location_path: str = ""
-    pub location_error: str = ""
-    pub volumes: Vec<Volume> = []
-    pub volume_highlight: u64 = 0
+    pub one_filesystem: bool = true
+    pub location: LocationState = .Closed
     pub scan: ScanState = .Idle { epoch: 0u64 }
-    pub age_mode: bool = false
+    pub mode: DisplayMode = .Bytes
     pub now_sec: i64 = 0
-    pub filter_query: str = ""
-    pub filter: Option<Matches> = .None
-    pub insights_open: bool = false
-    pub insights: Vec<Insight> = []
-    pub top_folders: Vec<u64> = []
-    pub reclaim_bytes: u64 = 0
-    pub reclaim_count: u64 = 0
+    pub filter: FilterState = .Off { query: "" }
+    pub insights: InsightsState = .Closed
     pub view: View = View {}
     pub menu_open: bool = false
-    pub panning: bool = false
-    pub pan_start_x: f32 = 0.0
-    pub pan_start_y: f32 = 0.0
-    pub pan_start_view: View = View {}
+    pub pan: PanState = .Idle
 }
 
 pub fn default_location() -> str needs { std.sys.Env } {
@@ -283,29 +339,47 @@ pub fn space_summary(space: SpaceInfo, marks: [Mark]) -> str {
     out
 }
 
-pub fn refresh_insights(mut s: State) {
-    let summary = reclaimable_summary(s.tree)
-    s.reclaim_bytes = summary.0
-    s.reclaim_count = summary.1
-    s.insights = reclaimable_findings(s.tree, INSIGHT_LIMIT)
-    s.top_folders = largest_folders(s.tree, INSIGHT_LIMIT)
-}
-
-priv fn refresh_filter(mut s: State) {
-    if std.text.trim(s.filter_query).is_empty() {
-        s.filter = .None
-    } else {
-        s.filter = filter_matches(s.tree, s.tree.root, s.filter_query)
+priv fn build_insights(tree: Tree) -> InsightsState {
+    let summary = reclaimable_summary(tree)
+    .Open {
+        findings: reclaimable_findings(tree, INSIGHT_LIMIT)
+        top_folders: largest_folders(tree, INSIGHT_LIMIT)
+        reclaim_bytes: summary.0
+        reclaim_count: summary.1
     }
 }
 
-pub fn filter_summary(filter: Option<Matches>) -> str {
+pub fn refresh_insights(mut s: State) {
+    let current = std.mem.take(mut s.insights)
+    s.insights = match move current {
+        .Closed => .Closed
+        .Open { .. } => build_insights(s.tree)
+    }
+}
+
+priv fn filter_state(tree: Tree, query: str) -> FilterState {
+    if std.text.trim(query).is_empty() { return .Off { query: query.clone() } }
+    match filter_matches(tree, tree.root, query) {
+        .Some(matches) => .Active { query: query.clone(), matches }
+        .None => .Off { query: query.clone() }
+    }
+}
+
+priv fn refresh_filter(mut s: State) {
+    let query = match s.filter {
+        .Off { query } => query.clone()
+        .Active { query, .. } => query.clone()
+    }
+    s.filter = filter_state(s.tree, query)
+}
+
+pub fn filter_summary(filter: FilterState) -> str {
     match filter {
-        .None => ""
-        .Some(m) => {
-            if m.count == 0u64 { return "no matches" }
-            let word = if m.count == 1u64 { "match" } else { "matches" }
-            "${m.count} $word  ${human_bytes(m.bytes)}"
+        .Off { .. } => ""
+        .Active { matches, .. } => {
+            if matches.count == 0u64 { return "no matches" }
+            let word = if matches.count == 1u64 { "match" } else { "matches" }
+            "${matches.count} $word  ${human_bytes(matches.bytes)}"
         }
     }
 }
@@ -346,6 +420,14 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     let vw = v.width()
     let vh = v.height()
     let scanning = s.scan.is_scanning()
+    let location_open = match s.location {
+        .Closed => false
+        .Open { .. } => true
+    }
+    let insights_open = match s.insights {
+        .Closed => false
+        .Open { .. } => true
+    }
     let menu_bar_h: f32 = if vh >= 180.0 { 28.0 } else { 0.0 }
     let bar_h: f32 = 46.0
     let crumb_h: f32 = 28.0
@@ -357,8 +439,8 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     let used_h = menu_bar_h + bar_h + options_h + legend_h + search_h + crumb_h + footer_h + help_h
     let mosaic_h = if vh > used_h { vh - used_h } else { 0.0 }
     let panel_w: f32 = if s.review.is_closed() { 0.0 } else { 300.0 }
-    let insight_w: f32 = if s.insights_open && s.review.is_closed() && !s.location_open { 300.0 } else { 0.0 }
-    let location_w: f32 = if s.location_open { 340.0 } else { 0.0 }
+    let insight_w: f32 = if insights_open && s.review.is_closed() && !location_open { 300.0 } else { 0.0 }
+    let location_w: f32 = if location_open { 340.0 } else { 0.0 }
     let side_w = panel_w + insight_w + location_w
     let mosaic_w = if vw > side_w { vw - side_w } else { 0.0 }
     let vr = view_root_of(s)
@@ -431,8 +513,8 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 draw_option_button(mut v, "opt_hidden", if opts.include_hidden { "Hidden: shown" } else { "Hidden: hidden" }, "I", opts.include_hidden, .ToggleHidden, t)
                 draw_option_button(mut v, "opt_hardlinks", if opts.dedup_hardlinks { "Links: deduped" } else { "Links: all" }, "H", opts.dedup_hardlinks, .ToggleHardlinks, t)
                 draw_option_button(mut v, "opt_metric", if opts.metric is .Files { "Metric: Files" } else { "Metric: Bytes" }, "M", opts.metric is .Files, .ToggleMetric, t)
-                draw_option_button(mut v, "opt_age", if s.age_mode { "Color: Age" } else { "Color: Kind" }, "A", s.age_mode, .ToggleAge, t)
-                draw_option_button(mut v, "opt_insights", "Worth a look", "W", s.insights_open, .ToggleInsights, t)
+                draw_option_button(mut v, "opt_age", if s.mode is .Age { "Color: Age" } else { "Color: Kind" }, "A", s.mode is .Age, .ToggleAge, t)
+                draw_option_button(mut v, "opt_insights", "Worth a look", "W", insights_open, .ToggleInsights, t)
             }
         }
         if legend_h > 0.0 {
@@ -442,7 +524,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             draw_search_bar(mut v, s, search_h, search_st, muted_st, t)
         }
         v.row("crumbs", ui.Box { h: .Fixed(crumb_h), style: crumb_st, align: .Center, gap: 4.0 }) { mut v =>
-            draw_location_button(mut v, s.location_open, t)
+            draw_location_button(mut v, location_open, t)
             draw_up_button(mut v, t)
             let crumbs = breadcrumb_trail(s)
             for i in 0..crumbs.len() {
@@ -468,7 +550,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             }
         }
         v.row("main", ui.Box { h: .Fixed(mosaic_h) }) { mut v =>
-            if s.location_open {
+            if location_open {
                 draw_location_panel(mut v, s, location_w, mosaic_h, panel_st, t)
             }
             if scanning {
@@ -480,7 +562,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 for tile in tiles {
                     let rect = view.project(tile.rect)
                     let mstate = if tile.others {
-                        if s.filter is .Some(_) { MatchState.Out } else { MatchState.Kept }
+                        if s.filter is .Active { MatchState.Out } else { MatchState.Kept }
                     } else {
                         node_match_state(s.tree, s.filter, tile.node)
                     }
@@ -488,7 +570,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                         ui.Color.srgb(46, 49, 56, 1.0)
                     } else {
                         let n = s.tree.nodes[tile.node]
-                        if s.age_mode {
+                        if s.mode is .Age {
                             if tile_age_bucket(n.modified, s.now_sec) is .Some(bucket) {
                                 age_fill(bucket, tile.depth, t.bg)
                             } else {
@@ -509,7 +591,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                     })
                     if !tile.others {
                         let n = s.tree.nodes[tile.node]
-                        if !s.age_mode && tile.depth == 0 && !(mstate is .Out) {
+                        if !(s.mode is .Age) && tile.depth == 0 && !(mstate is .Out) {
                             let strip_h = std.f32.min(2.0, rect.h)
                             if strip_h > 0.0 {
                                 let _ = v.paint_rect(ui.PaintRect {
@@ -656,9 +738,9 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             }
             let hit_tiles = tiles.clone()
             let current_hover = s.hover
-            let panning = s.panning
-            v.on_input(|move e| input_reply_pointer(hit_tiles.view_of(), move e, current_hover, view, area, panning))
-            if s.insights_open && s.review.is_closed() && !s.location_open {
+            let pan = s.pan
+            v.on_input(|move e| input_reply_pointer(hit_tiles.view_of(), move e, current_hover, view, area, pan))
+            if insights_open && s.review.is_closed() && !location_open {
                 draw_insights_panel(mut v, s, insight_w, mosaic_h, panel_st, title_st, muted_st, t)
             }
             if !s.review.is_closed() {
@@ -898,7 +980,11 @@ priv fn draw_search_bar(
             color: .Some(t.text)
         })
         v.text("search_label", "Find", muted_st)
-        v.field("filter_query", "Filter by name", s.filter_query, ui.FieldSpec {
+        let query = match s.filter {
+            .Off { query } => query.clone()
+            .Active { query, .. } => query.clone()
+        }
+        v.field("filter_query", "Filter by name", query.clone(), ui.FieldSpec {
             w: .Fixed(300.0)
             h: .Fixed(24.0)
             font: .Some(ui.Font.sized(FONT_CONTROL, ui.FACE_REGULAR))
@@ -908,7 +994,7 @@ priv fn draw_search_bar(
         if !summary.is_empty() {
             v.text("search_summary", summary, muted_st)
         }
-        if !s.filter_query.is_empty() {
+        if !query.is_empty() {
             v.button("search_clear", "Clear", .ClearFilter)
         }
     }
@@ -998,31 +1084,36 @@ priv fn draw_insights_panel(
     muted_st: ui.StyleId,
     t: ui.Theme,
 ) {
-    v.col("insights_panel", ui.Box { w: .Fixed(w), h: .Fixed(h), style: panel_st, gap: 4.0 }) { mut v =>
-        v.text("insights_title", "Worth a look", title_st)
-        let summary = "${human_bytes(s.reclaim_bytes)} reclaimable  ${s.reclaim_count} folders"
-        v.text("reclaim_summary", summary, muted_st)
-        if s.insights.is_empty() {
-            v.text("insights_none", "Nothing obviously reclaimable", muted_st)
-        } else {
-            for i in 0..s.insights.len() {
-                let item = s.insights[i]
-                let node = s.tree.nodes[item.node]
-                let key = "insight_${i}"
-                let selected = s.selected is .Some(sel) && sel == item.node
-                draw_list_row(mut v, ListRow { key, name: node.name.clone(), detail: item.reason.label(), badge: human_bytes(item.bytes) }, selected, .Jump { node: item.node }, t)
-            }
-        }
-        v.text("largest_title", "Largest folders", title_st)
-        if s.top_folders.is_empty() {
-            v.text("largest_none", "No folders with data", muted_st)
-        } else {
-            for i in 0..s.top_folders.len() {
-                let id = s.top_folders[i]
-                let node = s.tree.nodes[id]
-                let key = "largest_${i}"
-                let selected = s.selected is .Some(sel) && sel == id
-                draw_list_row(mut v, ListRow { key, name: node.name.clone(), detail: "", badge: human_bytes(node.bytes) }, selected, .Jump { node: id }, t)
+    match s.insights {
+        .Closed => {}
+        .Open { findings, top_folders, reclaim_bytes, reclaim_count } => {
+            v.col("insights_panel", ui.Box { w: .Fixed(w), h: .Fixed(h), style: panel_st, gap: 4.0 }) { mut v =>
+                v.text("insights_title", "Worth a look", title_st)
+                let summary = "${human_bytes(reclaim_bytes)} reclaimable  ${reclaim_count} folders"
+                v.text("reclaim_summary", summary, muted_st)
+                if findings.is_empty() {
+                    v.text("insights_none", "Nothing obviously reclaimable", muted_st)
+                } else {
+                    for i in 0..findings.len() {
+                        let item = findings[i]
+                        let node = s.tree.nodes[item.node]
+                        let key = "insight_${i}"
+                        let selected = s.selected is .Some(sel) && sel == item.node
+                        draw_list_row(mut v, ListRow { key, name: node.name.clone(), detail: item.reason.label(), badge: human_bytes(item.bytes) }, selected, .Jump { node: item.node }, t)
+                    }
+                }
+                v.text("largest_title", "Largest folders", title_st)
+                if top_folders.is_empty() {
+                    v.text("largest_none", "No folders with data", muted_st)
+                } else {
+                    for i in 0..top_folders.len() {
+                        let id = top_folders[i]
+                        let node = s.tree.nodes[id]
+                        let key = "largest_${i}"
+                        let selected = s.selected is .Some(sel) && sel == id
+                        draw_list_row(mut v, ListRow { key, name: node.name.clone(), detail: "", badge: human_bytes(node.bytes) }, selected, .Jump { node: id }, t)
+                    }
+                }
             }
         }
     }
@@ -1094,35 +1185,39 @@ priv fn draw_option_button(
 }
 
 priv fn draw_space_meter(mut v: ui.View<Msg>, s: State, vw: f32, track_st: ui.StyleId, muted_st: ui.StyleId) {
-    if s.space is .Some(space) {
-        let (reclaim, _) = mark_projection(s.marks)
-        v.text("space_summary", space_summary(space, s.marks), muted_st)
-        v.stack("space_bar", ui.Box { h: .Fixed(5.0), style: track_st }) { mut v =>
-            let track_w = if vw > 28.0 { vw - 28.0 } else { 0.0 }
-            let total = if space.total > 0u64 { space.total } else { 1u64 }
-            let used = std.num.min<u64>(SpaceInfo.used(space), total)
-            let reuse = std.num.min<u64>(reclaim, used)
-            let used_frac = (used.to_f64() / total.to_f64()).to_f32()
-            let keep_frac = (std.u64.saturating_sub(used, reuse).to_f64() / total.to_f64()).to_f32()
-            let used_w = track_w * used_frac
-            if used_w > 0.0 {
-                let _ = v.paint_rect(ui.PaintRect {
-                    at: ui.Rect.new(0.0, 0.0, used_w, 5.0)
-                    fill: ui.Color.srgb(210, 80, 80, 0.7)
-                })
-            }
-            let reclaim_w = track_w * (used_frac - keep_frac)
-            if reclaim_w > 0.0 {
-                let _ = v.paint_rect(ui.PaintRect {
-                    at: ui.Rect.new(track_w * keep_frac, 0.0, reclaim_w, 5.0)
-                    fill: ui.Color.srgb(70, 190, 120, 0.85)
-                })
+    match s.space {
+        .Measured { info: space, .. } => {
+            let (reclaim, _) = mark_projection(s.marks)
+            v.text("space_summary", space_summary(space, s.marks), muted_st)
+            v.stack("space_bar", ui.Box { h: .Fixed(5.0), style: track_st }) { mut v =>
+                let track_w = if vw > 28.0 { vw - 28.0 } else { 0.0 }
+                let total = if space.total > 0u64 { space.total } else { 1u64 }
+                let used = std.num.min<u64>(SpaceInfo.used(space), total)
+                let reuse = std.num.min<u64>(reclaim, used)
+                let used_frac = (used.to_f64() / total.to_f64()).to_f32()
+                let keep_frac = (std.u64.saturating_sub(used, reuse).to_f64() / total.to_f64()).to_f32()
+                let used_w = track_w * used_frac
+                if used_w > 0.0 {
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect.new(0.0, 0.0, used_w, 5.0)
+                        fill: ui.Color.srgb(210, 80, 80, 0.7)
+                    })
+                }
+                let reclaim_w = track_w * (used_frac - keep_frac)
+                if reclaim_w > 0.0 {
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect.new(track_w * keep_frac, 0.0, reclaim_w, 5.0)
+                        fill: ui.Color.srgb(70, 190, 120, 0.85)
+                    })
+                }
             }
         }
-    } else if s.free_bytes is .Some(free) {
-        v.text("space_summary", "Free: ${human_bytes(free)}", muted_st)
-    } else {
-        v.text("space_summary", "Free space: not measured", muted_st)
+        .FreeOnly { free, .. } => {
+            v.text("space_summary", "Free: ${human_bytes(free)}", muted_st)
+        }
+        .Unmeasured => {
+            v.text("space_summary", "Free space: not measured", muted_st)
+        }
     }
 }
 
@@ -1283,64 +1378,69 @@ priv fn draw_location_panel(mut v: ui.View<Msg>, s: State, w: f32, h: f32, panel
         color: .Some(ui.Color.srgb(252, 165, 165, 1.0))
         font: ui.Font.sized(FONT_CONTROL, ui.FACE_REGULAR)
     })
-    v.col("location_panel", ui.Box { w: .Fixed(w), h: .Fixed(h), style: panel_st, gap: 4.0 }) { mut v =>
-        v.text("location_title", "Open location", title_st)
-        for i in 0..s.volumes.len() {
-            let volume = s.volumes[i]
-            let selected = i == s.volume_highlight
-            let badge = if volume.device == "Home directory" { "Home" } else { volume.device.clone() }
-            let key = "volume_${i}"
-            draw_list_row(mut v, ListRow { key, name: volume.point.clone(), detail: "", badge }, selected, .PickVolume { index: i }, t)
+    match s.location {
+        .Closed => {}
+        .Open { path, error, volumes, highlight } => {
+            v.col("location_panel", ui.Box { w: .Fixed(w), h: .Fixed(h), style: panel_st, gap: 4.0 }) { mut v =>
+                v.text("location_title", "Open location", title_st)
+                for i in 0..volumes.len() {
+                    let volume = volumes[i]
+                    let selected = i == highlight
+                    let badge = if volume.device == "Home directory" { "Home" } else { volume.device.clone() }
+                    let key = "volume_${i}"
+                    draw_list_row(mut v, ListRow { key, name: volume.point.clone(), detail: "", badge }, selected, .PickVolume { index: i }, t)
+                }
+                v.row("location_actions", ui.Box { h: .Fixed(30.0), align: .Center, gap: 6.0 }) { mut v =>
+                    let field_id = v.scope_id().child("location_path")
+                    let field_st = v.style(ui.Style {
+                        pad: ui.Insets.xy(9.0, 5.0)
+                        radius: 5.0
+                        focus_for: field_id
+                        bg: .Some(ui.Color.srgb(17, 17, 19, 1.0))
+                        border_w: 1.0
+                        border: .Some(ui.Color.srgb(42, 42, 48, 1.0))
+                        hover_border: .Some(ui.Color.srgb(63, 63, 70, 1.0))
+                        pressed_border: .Some(accent.with_alpha(0.65))
+                        color: .Some(t.text)
+                    })
+                    v.field("location_path", "Folder path", path.clone(), ui.FieldSpec { h: .Fixed(30.0), font: .Some(ui.Font.sized(FONT_BODY, ui.FACE_REGULAR)), style: field_st }, |move value| .LocationPath { value })
+                    let open_st = v.style(ui.Style {
+                        font: ui.Font.sized(FONT_BODY, ui.FACE_MEDIUM)
+                        text_trim: .Cap
+                        pad: ui.Insets.xy(12.0, 0.0)
+                        radius: 5.0
+                        bg: .Some(ui.Color.over_srgb(t.surface, accent, 0.22))
+                        hover_bg: .Some(ui.Color.over_srgb(t.surface, accent, 0.30))
+                        pressed_bg: .Some(ui.Color.over_srgb(t.surface, accent, 0.36))
+                        border_w: 1.0
+                        border: .Some(accent.with_alpha(0.55))
+                        hover_border: .Some(accent.with_alpha(0.9))
+                        pressed_border: .Some(accent)
+                        color: .Some(ui.Color.srgb(252, 165, 165, 1.0))
+                        hover_color: .Some(ui.Color.srgb(254, 226, 226, 1.0))
+                        pressed_color: .Some(ui.Color.srgb(255, 255, 255, 1.0))
+                    })
+                    let cancel_st = v.style(ui.Style {
+                        font: ui.Font.sized(FONT_BODY, ui.FACE_MEDIUM)
+                        text_trim: .Cap
+                        pad: ui.Insets.xy(10.0, 0.0)
+                        radius: 5.0
+                        bg: .Some(ui.Color.clear())
+                        hover_bg: .Some(ui.Color.srgb(31, 31, 36, 1.0))
+                        pressed_bg: .Some(ui.Color.srgb(38, 38, 44, 1.0))
+                        color: .Some(t.muted)
+                        hover_color: .Some(t.text)
+                        pressed_color: .Some(t.text)
+                    })
+                    v.button_box("location_open", "Open", .Hug, .Fixed(30.0), open_st, .SubmitLocation)
+                    v.button_box("location_cancel", "Cancel", .Hug, .Fixed(30.0), cancel_st, .CloseLocation)
+                }
+                if error is .Some(message) {
+                    v.text("location_error", message, error_st)
+                }
+                v.text("location_hint", "Enter opens the path or highlighted mount", hint_st)
+            }
         }
-        v.row("location_actions", ui.Box { h: .Fixed(30.0), align: .Center, gap: 6.0 }) { mut v =>
-            let field_id = v.scope_id().child("location_path")
-            let field_st = v.style(ui.Style {
-                pad: ui.Insets.xy(9.0, 5.0)
-                radius: 5.0
-                focus_for: field_id
-                bg: .Some(ui.Color.srgb(17, 17, 19, 1.0))
-                border_w: 1.0
-                border: .Some(ui.Color.srgb(42, 42, 48, 1.0))
-                hover_border: .Some(ui.Color.srgb(63, 63, 70, 1.0))
-                pressed_border: .Some(accent.with_alpha(0.65))
-                color: .Some(t.text)
-            })
-            v.field("location_path", "Folder path", s.location_path, ui.FieldSpec { h: .Fixed(30.0), font: .Some(ui.Font.sized(FONT_BODY, ui.FACE_REGULAR)), style: field_st }, |move value| .LocationPath { value })
-            let open_st = v.style(ui.Style {
-                font: ui.Font.sized(FONT_BODY, ui.FACE_MEDIUM)
-                text_trim: .Cap
-                pad: ui.Insets.xy(12.0, 0.0)
-                radius: 5.0
-                bg: .Some(ui.Color.over_srgb(t.surface, accent, 0.22))
-                hover_bg: .Some(ui.Color.over_srgb(t.surface, accent, 0.30))
-                pressed_bg: .Some(ui.Color.over_srgb(t.surface, accent, 0.36))
-                border_w: 1.0
-                border: .Some(accent.with_alpha(0.55))
-                hover_border: .Some(accent.with_alpha(0.9))
-                pressed_border: .Some(accent)
-                color: .Some(ui.Color.srgb(252, 165, 165, 1.0))
-                hover_color: .Some(ui.Color.srgb(254, 226, 226, 1.0))
-                pressed_color: .Some(ui.Color.srgb(255, 255, 255, 1.0))
-            })
-            let cancel_st = v.style(ui.Style {
-                font: ui.Font.sized(FONT_BODY, ui.FACE_MEDIUM)
-                text_trim: .Cap
-                pad: ui.Insets.xy(10.0, 0.0)
-                radius: 5.0
-                bg: .Some(ui.Color.clear())
-                hover_bg: .Some(ui.Color.srgb(31, 31, 36, 1.0))
-                pressed_bg: .Some(ui.Color.srgb(38, 38, 44, 1.0))
-                color: .Some(t.muted)
-                hover_color: .Some(t.text)
-                pressed_color: .Some(t.text)
-            })
-            v.button_box("location_open", "Open", .Hug, .Fixed(30.0), open_st, .SubmitLocation)
-            v.button_box("location_cancel", "Cancel", .Hug, .Fixed(30.0), cancel_st, .CloseLocation)
-        }
-        if !s.location_error.is_empty() {
-            v.text("location_error", s.location_error, error_st)
-        }
-        v.text("location_hint", "Enter opens the path or highlighted mount", hint_st)
     }
 }
 
@@ -1360,24 +1460,27 @@ priv fn draw_review_panel(mut v: ui.View<Msg>, s: State, w: f32, h: f32, panel_s
             v.text("mark_more", "+ ${s.marks.len() - shown} more", muted_st)
         }
         let (reclaim, foreign) = mark_projection(s.marks)
-        let free_now: Option<u64> = if s.space is .Some(space) { .Some(space.available) }
-            else if s.free_bytes is .Some(f) { .Some(f) } else { .None }
-        if s.space is .Some(space) {
-            v.text("space_breakdown", space_summary(space, s.marks), muted_st)
-        }
-        if free_now is .Some(free) {
-            if s.free_after is .Some(after) {
-                v.text("free_after", "Free after removal: ${human_bytes(after)}", muted_st)
-            } else {
-                let projected = if s.space is .Some(space) {
-                    SpaceInfo.after_removing(space, reclaim).available
+        match s.space {
+            .Measured { info: space, after_removal } => {
+                v.text("space_breakdown", space_summary(space, s.marks), muted_st)
+                if after_removal is .Some(after) {
+                    v.text("free_after", "Free after removal: ${human_bytes(after)}", muted_st)
                 } else {
-                    projected_free(free, reclaim)
+                    let projected = SpaceInfo.after_removing(space, reclaim).available
+                    v.text("free_proj", "Free: ${human_bytes(space.available)}   Projected free: ${human_bytes(projected)}", muted_st)
                 }
-                v.text("free_proj", "Free: ${human_bytes(free)}   Projected free: ${human_bytes(projected)}", muted_st)
             }
-        } else {
-            v.text("free_unknown", "Free space: not measured", muted_st)
+            .FreeOnly { free, after_removal } => {
+                if after_removal is .Some(after) {
+                    v.text("free_after", "Free after removal: ${human_bytes(after)}", muted_st)
+                } else {
+                    let projected = projected_free(free, reclaim)
+                    v.text("free_proj", "Free: ${human_bytes(free)}   Projected free: ${human_bytes(projected)}", muted_st)
+                }
+            }
+            .Unmeasured => {
+                v.text("free_unknown", "Free space: not measured", muted_st)
+            }
         }
         if reclaim > 0u64 || foreign > 0u64 {
             v.text("projection_detail", "Reclaimable: ${human_bytes(reclaim)}   other volumes: ${human_bytes(foreign)}", muted_st)
@@ -1450,19 +1553,23 @@ priv fn input_reply_pointer(
     current_hover: Option<u64>,
     view: View,
     area: Rect,
-    panning: bool,
+    pan: PanState,
 ) -> ui.Reply<Msg> {
-    if !panning { return input_reply_in(tiles, move e, current_hover, view, area) }
-    let x = e.x
-    let y = e.y
-    let kind = move e.kind
-    match move kind {
-        .Move => .Send(.PanMove { x, y, area }),
-        .Leave | .Cancel => .Send(.PanCancel),
-        .Down { button: .Middle, .. } => .Send(.PanStart { x, y, view }),
-        .Up { button: .Middle } => .Send(.PanEnd),
-        .Up => .Take,
-        _ => .Pass
+    match pan {
+        .Idle => input_reply_in(tiles, move e, current_hover, view, area),
+        .Dragging { .. } => {
+            let x = e.x
+            let y = e.y
+            let kind = move e.kind
+            match move kind {
+                .Move => .Send(.PanMove { x, y, area }),
+                .Leave | .Cancel => .Send(.PanCancel),
+                .Down { button: .Middle, .. } => .Send(.PanStart { x, y, view }),
+                .Up { button: .Middle } => .Send(.PanEnd),
+                .Up => .Take,
+                _ => .Pass
+            }
+        }
     }
 }
 
@@ -1692,7 +1799,7 @@ priv fn apply_open_tree(mut s: State, path: str, move fresh: Tree)
     s.tree = fresh
     s.view_root = s.tree.root
     s.view = View.identity()
-    s.panning = false
+    s.pan = .Idle
     s.hover = .None
     s.selected = .None
     clear_marks(mut s.marks)
@@ -1700,16 +1807,11 @@ priv fn apply_open_tree(mut s: State, path: str, move fresh: Tree)
     s.show_help = false
     s.menu_open = false
     s.last_removed = 0
-    s.filter_query = ""
-    s.filter = .None
-    s.insights_open = false
-    refresh_insights(mut s)
+    s.filter = .Off { query: "" }
+    s.insights = .Closed
     s.notice = "opened ${path}"
-    s.location_open = false
-    s.location_path = ""
-    s.location_error = ""
+    s.location = .Closed
     refresh_measured_space(mut s)
-    s.free_after = .None
 }
 
 priv fn apply_rescan_tree(mut s: State, move fresh: Tree) needs { SpaceStatvfs } {
@@ -1724,11 +1826,11 @@ priv fn apply_rescan_tree(mut s: State, move fresh: Tree) needs { SpaceStatvfs }
     }
     s.hover = .None
     s.view = View.identity()
+    s.pan = .Idle
     refresh_marks(mut s.marks, s.tree)
     refresh_filter(mut s)
     refresh_insights(mut s)
     refresh_measured_space(mut s)
-    s.free_after = .None
     s.notice = "rescanned"
 }
 
@@ -1743,7 +1845,12 @@ priv fn finish_scanning(
     s.scan = .Idle { epoch: epoch + 1u64 }
     if intent is .OpenPath {
         if !fresh.root_ok {
-            s.location_error = "cannot read ${target}"
+            s.location = .Open {
+                path: target.clone()
+                error: .Some("cannot read ${target}")
+                volumes: []
+                highlight: 0u64
+            }
             s.notice = "scan failed"
             return false
         }
@@ -1782,11 +1889,10 @@ priv fn cancel_scan(mut s: State) {
         .Idle { epoch } => {
             s.scan = .Idle { epoch }
         }
-        .Scanning { job, intent, epoch, .. } => {
+        .Scanning { job, epoch, .. } => {
             let old_job = job
             ScanJob.cancel(mut old_job)
             s.scan = .Idle { epoch: epoch + 1u64 }
-            if intent is .OpenPath { s.location_error = "" }
         }
     }
     s.notice = "scan cancelled"
@@ -1842,14 +1948,13 @@ pub fn open_location_path(mut s: State, raw: str) -> bool
     let path = if resolve_location(raw) is .Some(p) {
         p
     } else {
-        s.location_error = "cannot open that directory"
+        if s.location is .Open { set_location_error(mut s, "cannot open that directory") }
+        else { s.notice = "cannot open that directory" }
         return false
     }
     if s.scan.is_scanning() { cancel_scan(mut s) }
     begin_scan(mut s, path, .OpenPath)
-    s.location_open = false
-    s.location_path = ""
-    s.location_error = ""
+    s.location = .Closed
     s.notice = ""
     let state = std.mem.take(mut s.scan)
     match move state {
@@ -1881,15 +1986,29 @@ pub fn open_location_path(mut s: State, raw: str) -> bool
     true
 }
 
+priv fn set_location_error(mut s: State, message: str) {
+    let current = std.mem.take(mut s.location)
+    s.location = match move current {
+        .Closed => .Closed
+        .Open { path, volumes, highlight, .. } => .Open {
+            path
+            error: .Some(message.clone())
+            volumes
+            highlight
+        }
+    }
+}
+
 priv fn show_location_picker(mut s: State) needs { std.sys.Fs, std.sys.Env } {
     s.review = .Closed
-    s.insights_open = false
+    s.insights = .Closed
     s.menu_open = false
-    s.location_open = true
-    s.location_path = ""
-    s.location_error = ""
-    s.volumes = discover_locations()
-    s.volume_highlight = 0
+    s.location = .Open {
+        path: ""
+        error: .None
+        volumes: discover_locations()
+        highlight: 0u64
+    }
 }
 
 priv fn go_parent(mut s: State)
@@ -1912,71 +2031,95 @@ priv fn go_parent(mut s: State)
 
 priv fn submit_location(mut s: State)
     needs { std.sys.Fs, std.sys.Env, std.os.Libc, SpaceStatvfs } {
-    let typed = std.text.trim(s.location_path)
+    let raw = match s.location {
+        .Closed => return
+        .Open { path, .. } => path.clone()
+    }
+    let typed = std.text.trim(raw)
     if !typed.is_empty() {
-        let raw = s.location_path.clone()
         let _ = open_location_path(mut s, raw)
         return
     }
-    if s.volumes.is_empty() {
-        s.location_error = "enter a folder path"
-        return
+    let choice: Option<str> = match s.location {
+        .Closed => return
+        .Open { volumes, highlight, .. } => {
+            if volumes.is_empty() {
+                .None
+            } else {
+                let index = if highlight < volumes.len() { highlight } else { 0u64 }
+                .Some(volumes[index].point.clone())
+            }
+        }
     }
-    let index = if s.volume_highlight < s.volumes.len() { s.volume_highlight } else { 0u64 }
-    let point = s.volumes[index].point.clone()
-    let _ = open_location_path(mut s, point)
+    match choice {
+        .Some(point) => { let _ = open_location_path(mut s, point) }
+        .None => set_location_error(mut s, "enter a folder path")
+    }
 }
 
 priv fn pick_volume(mut s: State, index: u64)
     needs { std.sys.Fs, std.sys.Env, std.os.Libc, SpaceStatvfs } {
-    if index >= s.volumes.len() { return }
-    s.volume_highlight = index
-    let point = s.volumes[index].point.clone()
+    let point = match s.location {
+        .Closed => return
+        .Open { volumes, .. } => {
+            if index >= volumes.len() { return }
+            volumes[index].point.clone()
+        }
+    }
+    let current = std.mem.take(mut s.location)
+    s.location = match move current {
+        .Closed => .Closed
+        .Open { path, error, volumes, .. } => .Open {
+            path
+            error
+            volumes
+            highlight: index
+        }
+    }
     let _ = open_location_path(mut s, point)
 }
 
 priv fn move_volume_highlight(mut s: State, dir: Dir) {
-    if s.volumes.is_empty() { return }
-    match dir {
-        .Left | .Up => {
-            if s.volume_highlight == 0u64 {
-                s.volume_highlight = s.volumes.len() - 1u64
+    let current = std.mem.take(mut s.location)
+    s.location = match move current {
+        .Closed => .Closed
+        .Open { path, error, volumes, highlight } => {
+            if volumes.is_empty() {
+                .Open { path, error, volumes, highlight }
             } else {
-                s.volume_highlight -= 1u64
+                let next = match dir {
+                    .Left | .Up => if highlight == 0u64 { volumes.len() - 1u64 } else { highlight - 1u64 }
+                    .Right | .Down => (highlight + 1u64) % volumes.len()
+                }
+                .Open { path, error, volumes, highlight: next }
             }
-        }
-        .Right | .Down => {
-            s.volume_highlight = (s.volume_highlight + 1u64) % s.volumes.len()
         }
     }
 }
 
 priv fn refresh_measured_space(mut s: State) needs { SpaceStatvfs } {
-    s.space = space_info(s.path)
-    if s.space is .Some(space) {
-        s.free_bytes = .Some(space.available)
+    if space_info(s.path) is .Some(info) {
+        s.space = .Measured { info, after_removal: .None }
+    } else if measure_free_space(s.path) is .Some(free) {
+        s.space = .FreeOnly { free, after_removal: .None }
     } else {
-        s.free_bytes = measure_free_space(s.path)
+        s.space = .Unmeasured
     }
 }
 
 pub fn current_scan_options(s: State) -> ScanOptions {
-    if s.tree.measured {
-        let opts = s.options
-        opts.apparent = s.tree.apparent
-        opts.include_hidden = s.tree.include_hidden
-        opts.dedup_hardlinks = s.tree.dedup_hardlinks
-        opts.metric = s.tree.metric
-        opts
-    } else {
-        s.options
+    ScanOptions {
+        apparent: s.tree.apparent
+        one_filesystem: s.one_filesystem
+        dedup_hardlinks: s.tree.dedup_hardlinks
+        include_hidden: s.tree.include_hidden
+        metric: s.mode.metric()
     }
 }
 
 priv fn apply_options(mut s: State, options: ScanOptions, notice: str) {
     let vr_path = node_path(s.tree, view_root_of(s)) ?? s.path.clone()
     let sel_path: Option<str> = if s.selected is .Some(n) { node_path(s.tree, n) } else { .None }
-    s.options = options
     s.tree = reproject(move s.tree, options)
     let vr = resolve_path(s.tree, vr_path) ?? s.tree.root
     s.view_root = if node_visible(s.tree, vr) { vr } else { s.tree.root }
@@ -1992,10 +2135,15 @@ priv fn apply_options(mut s: State, options: ScanOptions, notice: str) {
     }
     s.hover = .None
     s.view = View.identity()
+    s.pan = .Idle
     refresh_marks(mut s.marks, s.tree)
     refresh_filter(mut s)
     refresh_insights(mut s)
-    s.free_after = .None
+    s.space = match s.space {
+        .Unmeasured => .Unmeasured
+        .FreeOnly { free, .. } => .FreeOnly { free, after_removal: .None }
+        .Measured { info, .. } => .Measured { info, after_removal: .None }
+    }
     s.notice = notice.clone()
 }
 
@@ -2018,26 +2166,26 @@ priv fn toggle_hardlinks(mut s: State) {
 }
 
 priv fn toggle_metric(mut s: State) {
-    s.age_mode = false
+    s.mode = s.mode.toggled()
     let opts = current_scan_options(s)
-    opts.metric = opts.metric.toggled()
     apply_options(mut s, opts, if opts.metric is .Files { "ranking by files" } else { "ranking by bytes" })
 }
 
 priv fn toggle_age(mut s: State) {
-    if s.age_mode {
-        s.age_mode = false
-        s.notice = "category colours"
-        return
-    }
-    let opts = current_scan_options(s)
-    if opts.metric is .Files {
-        opts.metric = .Bytes
-        s.age_mode = true
-        apply_options(mut s, opts, "age colours")
-    } else {
-        s.age_mode = true
-        s.notice = "age colours"
+    match s.mode {
+        .Bytes => {
+            s.mode = .Age
+            s.notice = "age colours"
+        }
+        .Age => {
+            s.mode = .Bytes
+            s.notice = "category colours"
+        }
+        .Files => {
+            s.mode = .Age
+            let opts = current_scan_options(s)
+            apply_options(mut s, opts, "age colours")
+        }
     }
 }
 
@@ -2072,11 +2220,16 @@ priv fn perform_removal(mut s: State, mode: RemovalMode) needs { std.sys.Fs, std
     s.selected = .Some(view_root_of(s))
     s.hover = .None
     s.view = View.identity()
+    s.pan = .Idle
     refresh_marks(mut s.marks, s.tree)
     refresh_filter(mut s)
     refresh_insights(mut s)
     refresh_measured_space(mut s)
-    s.free_after = s.free_bytes
+    s.space = match s.space {
+        .Unmeasured => .Unmeasured
+        .FreeOnly { free, .. } => .FreeOnly { free, after_removal: .Some(free) }
+        .Measured { info, .. } => .Measured { info, after_removal: .Some(info.available) }
+    }
     s.review = if s.marks.is_empty() { .Closed } else { .Choosing { mode } }
 }
 
@@ -2106,14 +2259,8 @@ priv fn step_review(mut s: State, move msg: Msg) -> bool needs { std.sys.Fs, std
                     s.notice = "nothing is marked"
                 } else {
                     s.review = .Choosing { mode: .Trash }
-                    s.insights_open = false
-                    if s.free_bytes is .None {
-                        if s.space is .Some(space) {
-                            s.free_bytes = .Some(space.available)
-                        } else {
-                            refresh_measured_space(mut s)
-                        }
-                    }
+                    s.insights = .Closed
+                    if s.space is .Unmeasured { refresh_measured_space(mut s) }
                 }
             }
             true
@@ -2193,23 +2340,29 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         }
         return
     }
-    if s.location_open {
+    let location_open = match s.location {
+        .Closed => false
+        .Open { .. } => true
+    }
+    if location_open {
         match move msg {
             .LocationPath { value } => {
-                s.location_path = value
-                s.location_error = ""
+                let current = std.mem.take(mut s.location)
+                s.location = match move current {
+                    .Closed => .Closed
+                    .Open { volumes, highlight, .. } => .Open {
+                        path: value
+                        error: .None
+                        volumes
+                        highlight
+                    }
+                }
             }
             .SubmitLocation => submit_location(mut s)
             .Activate => submit_location(mut s)
             .PickVolume { index } => pick_volume(mut s, index)
-            .CloseLocation | .OpenLocation => {
-                s.location_open = false
-                s.location_error = ""
-            }
-            .Escape => {
-                s.location_open = false
-                s.location_error = ""
-            }
+            .CloseLocation | .OpenLocation => s.location = .Closed
+            .Escape => s.location = .Closed
             .Arrow { dir } => move_volume_highlight(mut s, dir)
             .ToggleMenu | .CloseMenu => s.menu_open = false
             .Quit => cmds.quit()
@@ -2296,13 +2449,16 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
             }
         }
         .Escape => {
+            let filter_text = match s.filter {
+                .Off { query } => !query.is_empty()
+                .Active { .. } => true
+            }
             if s.menu_open {
                 s.menu_open = false
             } else if s.show_help {
                 s.show_help = false
-            } else if !s.filter_query.is_empty() || s.filter is .Some(_) {
-                s.filter_query = ""
-                s.filter = .None
+            } else if filter_text {
+                s.filter = .Off { query: "" }
             } else {
                 let vr = view_root_of(s)
                 if vr != s.tree.root {
@@ -2364,23 +2520,24 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
             if s.review.is_closed() { toggle_age(mut s) }
         }
         .FilterQuery { value } => {
-            s.filter_query = value
-            refresh_filter(mut s)
+            s.filter = filter_state(s.tree, value)
         }
         .ClearFilter => {
-            s.filter_query = ""
-            s.filter = .None
+            s.filter = .Off { query: "" }
         }
         .FocusFilter => {
             if s.review.is_closed() { cmds.focus(filter_field_id()) }
         }
         .ToggleInsights => {
-            if s.review.is_closed() && !s.location_open {
-                s.insights_open = !s.insights_open
-                if s.insights_open { refresh_insights(mut s) }
+            if s.review.is_closed() {
+                let current = std.mem.take(mut s.insights)
+                s.insights = match move current {
+                    .Closed => build_insights(s.tree)
+                    .Open { .. } => .Closed
+                }
             }
         }
-        .CloseInsights => { s.insights_open = false }
+        .CloseInsights => { s.insights = .Closed }
         .OpenLocation => {
             if s.review.is_closed() { show_location_picker(mut s) }
         }
@@ -2401,29 +2558,32 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
             if s.review.is_closed() { zoom_by(mut s, 1.0 / 1.25) }
         }
         .ResetView => {
-            if s.review.is_closed() { s.view = View.identity() }
+            if s.review.is_closed() {
+                s.view = View.identity()
+                s.pan = .Idle
+            }
         }
         .PanStart { x, y, view: start } => {
             if s.review.is_closed() {
-                s.panning = true
-                s.pan_start_x = x
-                s.pan_start_y = y
-                s.pan_start_view = start
+                s.pan = .Dragging { start_x: x, start_y: y, start_view: start }
                 s.view = start
                 s.hover = .None
             }
         }
         .PanMove { x, y, area } => {
-            if s.panning {
-                s.view = pan_view(s.pan_start_view, area, s.pan_start_x, s.pan_start_y, x, y)
+            match s.pan {
+                .Idle => {}
+                .Dragging { start_x, start_y, start_view } => {
+                    s.view = pan_view(start_view, area, start_x, start_y, x, y)
+                }
             }
         }
         .PanEnd | .PanCancel => {
-            s.panning = false
+            s.pan = .Idle
             s.hover = .None
         }
         .ToggleMenu => {
-            if s.review.is_closed() && !s.location_open {
+            if s.review.is_closed() {
                 s.menu_open = !s.menu_open
             }
         }
@@ -2439,7 +2599,10 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
             } else if index == 3u64 {
                 if s.review.is_closed() { zoom_by(mut s, 1.0 / 1.25) }
             } else if index == 4u64 {
-                if s.review.is_closed() { s.view = View.identity() }
+                if s.review.is_closed() {
+                    s.view = View.identity()
+                    s.pan = .Idle
+                }
             } else if index == 5u64 {
                 s.show_help = !s.show_help
             } else if index == 6u64 {
@@ -2453,17 +2616,13 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
 pub fn run(move path: str, move tree: Tree) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, SpaceStatvfs, std.sys.Clock } {
     let vr = tree.root
     let now_sec = std.time.wall_ns() / 1_000_000_000
-    let options = ScanOptions {
-        apparent: tree.apparent
-        one_filesystem: true
-        dedup_hardlinks: tree.dedup_hardlinks
-        include_hidden: tree.include_hidden
-        metric: tree.metric
+    let mode: DisplayMode = if tree.metric is .Files { .Files } else { .Bytes }
+    let space = if space_info(path) is .Some(info) {
+        SpaceState.Measured { info, after_removal: .None }
+    } else {
+        SpaceState.Unmeasured
     }
-    let space = space_info(path)
-    let free_bytes: Option<u64> = if space is .Some(s) { .Some(s.available) } else { .None }
-    let state = State { path, tree, view_root: vr, space, free_bytes, options, now_sec }
-    refresh_insights(mut state)
+    let state = State { path, tree, view_root: vr, space, mode, now_sec }
     ui.app.run("diskvein", 1180.0, 760.0, state, draw,
         |mut st: State, move msg: Msg, mut cmds: ui.Cmds<Msg>| {
             on(mut st, move msg, mut cmds)
@@ -2503,7 +2662,7 @@ priv fn draw_legend(mut v: ui.View<Msg>, s: State, t: ui.Theme, h: f32, legend_s
         font: ui.Font.sized(FONT_CAPTION, ui.FACE_REGULAR)
     })
     v.row("legend", ui.Box { h: .Fixed(h), style: legend_st, align: .Center, gap: 10.0 }) { mut v =>
-        if s.age_mode {
+        if s.mode is .Age {
             for i in 0..5u64 {
                 let key = "legend_age_${i}"
                 let sw = v.style(ui.Style { bg: .Some(age_accent(i)) })
