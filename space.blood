@@ -249,6 +249,18 @@ priv fn same_mount_volume(own: Mount, other: Mount) -> bool {
     own.source == other.source && own.fstype == other.fstype && !is_snapshot(other)
 }
 
+pub fn mount_boundaries_in(mounts: [Mount], root: str) -> Vec<str> {
+    let norm_root = std.path.normalize(root)
+    let out: Vec<str> = []
+    for mount in mounts {
+        let point = std.path.normalize(mount.point)
+        if point != norm_root && path_within(point, norm_root) && !out.contains(point) {
+            out.push(point)
+        }
+    }
+    out
+}
+
 pub fn attribution_in(mounts: [Mount], root: str, path: str) -> Attribution {
     let own = covering(mounts, root)
     let other = covering(mounts, path)

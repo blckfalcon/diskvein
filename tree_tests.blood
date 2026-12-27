@@ -37,6 +37,8 @@ test "scan of a missing root reports failure" {
         let tree = scan("/definitely/not/here/diskvein", ScanOptions.defaults())
         assert !tree.root_ok
         assert tree.total_bytes == 0
+        assert tree.errors.len() == 1u64
+        assert tree.errors[0u64].contains("diskvein")
     }
 }
 
@@ -93,6 +95,7 @@ test "parallel scan handles many subdirectories and nested totals" {
         }
         let tree = scan(t.path(), ScanOptions { apparent: true, one_filesystem: true, dedup_hardlinks: true })
         assert tree.root_ok && tree.unreadable == 0u64
+        assert tree.parallel
         assert tree.total_bytes == expected
         assert tree.total_files == 48u64
         assert tree.nodes.len() == 1u64 + 10u64 + 40u64 + 8u64
@@ -283,4 +286,117 @@ test "virtual std.sys.MemFs projection honors hidden and files metric" {
         assert files.total_files == 2u64
         assert files.metric is .Files
     }
+}
+
+test "parallel and serial scans agree across batches, dirs, and hardlinks" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("dv-par-serial")?
+        defer std.test.TempDir.close_quiet(move t)
+        for i in 0..1100u64 {
+            std.sys.write_text(t.join("top${i}.bin")?, "abcd")?
+        }
+        for d in 0..12u64 {
+            let dir = t.join("sub${d}")?
+            std.sys.Fs.create_dir(dir)?
+            for j in 0..17u64 {
+                std.sys.write_text(t.join("sub${d}/f${j}.bin")?, "xy")?
+            }
+        }
+        let a = t.join("sub0/f0.bin")?
+        let b = t.join("sub1/alias.bin")?
+        std.os.link_bytes(std.bytes.of_str(a), std.bytes.of_str(b))?
+        let opts = ScanOptions.defaults()
+        opts.apparent = true
+        let parallel = scan(t.path(), opts)
+        let serial = scan_serial(t.path(), opts)
+        assert parallel.root_ok && serial.root_ok
+        assert parallel.parallel && !serial.parallel
+        assert parallel.unreadable == 0u64 && serial.unreadable == 0u64
+        assert parallel.total_bytes == serial.total_bytes
+        assert parallel.total_files == serial.total_files
+        assert parallel.nodes.len() == serial.nodes.len()
+        assert parallel.total_files == 1100u64 + 12u64 * 17u64 + 1u64
+        assert parallel.total_bytes == 1100u64 * 4u64 + 12u64 * 17u64 * 2u64
+        let probe = t.join("sub11/f16.bin")?
+        let p_node = resolve_path(parallel, probe) ?? NO_NODE
+        let s_node = resolve_path(serial, probe) ?? NO_NODE
+        assert p_node != NO_NODE && s_node != NO_NODE
+        assert (node_path(parallel, p_node) ?? "") == probe
+        assert (node_path(serial, s_node) ?? "") == probe
+    }
+}
+
+test "error capture keeps at most MAX_ERROR_DETAIL messages" {
+    let arena = std.sync.Shared.new_mutex<Arena>(Arena {
+        nodes: []
+        hardlinks: []
+        unreadable: 0
+        errors: []
+    })
+    for i in 0..100u64 {
+        let messages: Vec<str> = []
+        messages.push("failure ${i}")
+        record_batch_errors(arena, 1u64, move messages)
+    }
+    let stats = std.sync.Shared.with_mutex(arena, |mut a: Arena| (a.unreadable, a.errors.len()))
+    std.sync.Shared.release_mutex_with(move arena) { move _a => () }
+    assert stats.0 == 100u64
+    assert stats.1 == MAX_ERROR_DETAIL
+}
+
+test "compact node storage keeps a million-entry synthetic tree bounded" {
+    let initial: Vec<Node> = []
+    initial.push(Node { name: "/synthetic", kind: .Dir, bytes: 0, files: 0, children: [], category: .Other, parent: NO_NODE })
+    let arena = std.sync.Shared.new_mutex<Arena>(Arena {
+        nodes: initial
+        hardlinks: []
+        unreadable: 0
+        errors: []
+    })
+    let _ = std.mem.trim_heap()
+    let rss_before = std.perf.rss_bytes() ?? 0u64
+    let total = 1_000_000u64
+    let pushed = 0u64
+    while pushed < total {
+        let count = std.num.min<u64>(total - pushed, META_BATCH)
+        let batch: Vec<Node> = Vec.with_capacity(count)
+        for i in 0..count {
+            batch.push(Node {
+                name: "f${pushed + i}"
+                kind: .File
+                bytes: 0
+                files: 0
+                children: []
+                category: .Other
+                parent: 0u64
+                apparent: 0
+                raw_files: 1
+            })
+        }
+        let dirs: Vec<BatchDir> = []
+        let links: Vec<(u64, u64, u64, u64)> = []
+        let committed = commit_batch(arena, 0u64, move batch, move dirs, move links)
+        assert committed.is_empty()
+        pushed += count
+    }
+    let rss_after = std.perf.rss_bytes() ?? 0u64
+    let stats = std.sync.Shared.with_mutex(arena, |mut a: Arena| (a.nodes.len(), a.nodes[0u64].children.len(), a.errors.len()))
+    std.sync.Shared.release_mutex_with(move arena) { move _a => () }
+    assert stats.0 == total + 1u64
+    assert stats.1 == total
+    assert stats.2 == 0u64
+    assert std.mem.size_of<Node>() * total <= 128u64 * 1024u64 * 1024u64
+    if rss_before > 0u64 && rss_after > rss_before {
+        assert rss_after - rss_before <= 384u64 * 1024u64 * 1024u64
+    }
+}
+
+test "mount boundaries and virtual roots are excluded only below the scan root" {
+    assert is_scan_boundary(["/mnt/data"], "/mnt/data")
+    assert is_scan_boundary(["/mnt/data"], "/mnt/data/")
+    assert !is_scan_boundary(["/mnt/data"], "/mnt/other")
+    assert !is_scan_boundary([], "/mnt/data")
+    assert is_virtual_dir_path("/proc")
+    assert is_virtual_dir_path("/sys/")
+    assert !is_virtual_dir_path("/proc2")
 }

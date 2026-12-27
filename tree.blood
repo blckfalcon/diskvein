@@ -26,11 +26,7 @@ pub struct Node {
     pub apparent: u64 = 0
     pub raw_files: u64 = 0
     pub hidden: bool = false
-    pub measured: bool = false
-    pub hardlinked: bool = false
-    pub link_dev: u64 = 0
-    pub link_ino: u64 = 0
-    pub link_ino_hi: u64 = 0
+    pub link_slot: u32 = NO_LINK
     pub reclaim: Option<Reclaim> = .None
     pub modified: i64 = 0
 }
@@ -48,6 +44,9 @@ pub struct Tree {
     pub dedup_hardlinks: bool = true
     pub metric: Metric = .Bytes
     pub measured: bool = false
+    pub parallel: bool = false
+    pub errors: Vec<str> = []
+    pub hardlinks: Vec<(u64, u64, u64)> = []
 }
 
 @derive(Copy, Eq, Show)
@@ -69,18 +68,40 @@ pub fn ScanOptions.defaults() -> ScanOptions {
     }
 }
 
+pub const NO_LINK: u32 = 4294967295u32
+priv const MAX_ERROR_DETAIL: u64 = 50u64
+priv const META_BATCH: u64 = 1024u64
 priv const PAR_MIN_ENTRIES: u64 = 16u64
 
-priv struct ScanPart {
+priv struct Arena {
     nodes: Vec<Node>
+    hardlinks: Vec<(u64, u64, u64)>
     unreadable: u64
+    errors: Vec<str>
+}
+
+priv struct FsCtx {
+    nodes: Vec<Node>
+    hardlinks: Vec<(u64, u64, u64)>
+    unreadable: u64
+    errors: Vec<str>
+}
+
+priv struct BatchName {
+    name: str
+    hidden: bool
+}
+
+priv struct BatchDir {
+    local: u64
+    name: str
+    path: str
 }
 
 priv struct DirChild {
+    id: u64
     name: str
-    category: Category
-    hidden: bool
-    modified: i64
+    path: str
 }
 
 @derive(Copy, Eq, Ord, Hash)
@@ -93,55 +114,90 @@ priv struct LinkKey {
 pub fn scan(path: str, options: ScanOptions) -> Tree
     needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
     let root_meta = try { std.sys.Fs.lstat(path)? } catch {
-        std.sys.IoError { .. } => {
-            let nodes: Vec<Node> = []
-            nodes.push(Node {
-                name: path.clone()
-                kind: .Dir
-                bytes: 0
-                files: 0
-                children: []
-                category: .Other
-                parent: NO_NODE
-            })
-            return Tree {
-                nodes
-                root: 0
-                path: path.clone()
-                total_bytes: 0
-                total_files: 0
-                unreadable: 1
-                root_ok: false
-            }
-        }
+        std.sys.IoError { .. } => return missing_root_tree(path)
     }
     let root_dev = root_meta.dev
     let root_modified = timestamp_secs(root_meta.modified.ns)
     let opened = try { std.sys.Fs.open(path, .Read)? } catch {
-        std.sys.IoError { .. } => return scan_fs(path, root_dev, root_modified, options)
+        std.sys.IoError { .. } => return scan_fs_root(path, root_dev, root_modified, options)
     }
     let native = std.sys.Fs.native_fd(opened) is .Some(_)
     if !native {
         let _ = try { std.sys.Fs.close(move opened)?; true } catch {
             std.sys.IoError { .. } => false
         }
-        return scan_fs(path, root_dev, root_modified, options)
+        return scan_fs_root(path, root_dev, root_modified, options)
     }
     let raw = std.os.into_raw(move opened)
     let dir = std.os.DirFd.from_raw(raw)
     defer std.os.DirFd.close_quiet(move dir)
-    let part = new_dir_part(path, .Other, root_modified)
-    scan_dir_into(std.os.DirFd.borrow_dir(dir), mut part, root_dev, options)
-    finish_host_tree(path, move part, options)
+    let boundaries = scan_mount_boundaries(path)
+    let initial_nodes: Vec<Node> = []
+    initial_nodes.push(Node {
+        name: path.clone()
+        kind: .Dir
+        bytes: 0
+        files: 0
+        children: []
+        category: .Other
+        parent: NO_NODE
+        modified: root_modified
+    })
+    let arena = std.sync.Shared.new_mutex<Arena>(Arena {
+        nodes: initial_nodes
+        hardlinks: []
+        unreadable: 0
+        errors: []
+    })
+    scan_dir_into(dir, 0u64, path, root_dev, boundaries, options, arena)
+    let finished = match std.sync.Shared.try_unwrap_mutex(move arena) {
+        .Ok(a) => a
+        .Err(still) => {
+            std.sync.Shared.release_mutex_with(move still) { move _a => () }
+            Arena { nodes: [], hardlinks: [], unreadable: 1, errors: [] }
+        }
+    }
+    finish_tree(path, move finished, options, true)
 }
 
-priv fn timestamp_secs(ns: i64) -> i64 {
-    if ns <= 0 { 0 } else { ns / 1_000_000_000 }
+priv fn scan_serial(path: str, options: ScanOptions) -> Tree needs { std.sys.Fs } {
+    let root_meta = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { .. } => return missing_root_tree(path)
+    }
+    let modified = timestamp_secs(root_meta.modified.ns)
+    scan_fs_root(path, root_meta.dev, modified, options)
 }
 
-priv fn finish_host_tree(path: str, move part: ScanPart, options: ScanOptions) -> Tree {
-    let unreadable = part.unreadable
-    let nodes = part.nodes
+priv fn missing_root_tree(path: str) -> Tree {
+    let nodes: Vec<Node> = []
+    nodes.push(Node {
+        name: path.clone()
+        kind: .Dir
+        bytes: 0
+        files: 0
+        children: []
+        category: .Other
+        parent: NO_NODE
+    })
+    let errors: Vec<str> = []
+    errors.push("${path}: cannot read")
+    Tree {
+        nodes
+        root: 0
+        path: path.clone()
+        total_bytes: 0
+        total_files: 0
+        unreadable: 1
+        root_ok: false
+        errors
+    }
+}
+
+priv fn finish_tree(path: str, move a: Arena, options: ScanOptions, parallel: bool) -> Tree {
+    let unreadable = a.unreadable
+    let errors = a.errors
+    let hardlinks = a.hardlinks
+    let nodes = a.nodes
     let tree = Tree {
         nodes
         root: 0
@@ -155,21 +211,59 @@ priv fn finish_host_tree(path: str, move part: ScanPart, options: ScanOptions) -
         dedup_hardlinks: options.dedup_hardlinks
         metric: options.metric
         measured: true
+        parallel
+        errors
+        hardlinks
     }
     reproject_tree(mut tree, options)
     tree
 }
 
-priv struct FsCtx {
-    nodes: Vec<Node>
-    unreadable: u64
+priv fn timestamp_secs(ns: i64) -> i64 {
+    if ns <= 0 { 0 } else { ns / 1_000_000_000 }
 }
 
-priv fn scan_fs(path: str, root_dev: u64, root_modified: i64, options: ScanOptions) -> Tree
-    needs { std.sys.Fs } {
+priv fn scan_mount_boundaries(root: str) -> Vec<str> needs { std.sys.Fs } {
+    if current_mount_table() is .Some(mounts) { mount_boundaries_in(mounts, root) } else { [] }
+}
+
+priv fn is_scan_boundary(boundaries: [str], path: str) -> bool {
+    if boundaries.is_empty() { return false }
+    let p = std.path.normalize(path)
+    for point in boundaries {
+        if point == p { return true }
+    }
+    false
+}
+
+priv fn is_virtual_dir_path(path: str) -> bool {
+    let p = std.path.normalize(path)
+    p == "/proc" || p == "/sys" || p == "/dev"
+        || p == "/System/Volumes/Data" || p == "/Network"
+}
+
+priv fn scan_fs_root(
+    path: str,
+    root_dev: u64,
+    root_modified: i64,
+    options: ScanOptions,
+) -> Tree needs { std.sys.Fs } {
+    let boundaries = scan_mount_boundaries(path)
+    scan_fs(path, root_dev, root_modified, boundaries, options)
+}
+
+priv fn scan_fs(
+    path: str,
+    root_dev: u64,
+    root_modified: i64,
+    boundaries: [str],
+    options: ScanOptions,
+) -> Tree needs { std.sys.Fs } {
     let ctx = FsCtx {
         nodes: []
+        hardlinks: []
         unreadable: 0
+        errors: []
     }
     ctx.nodes.push(Node {
         name: path.clone()
@@ -179,12 +273,13 @@ priv fn scan_fs(path: str, root_dev: u64, root_modified: i64, options: ScanOptio
         children: []
         category: .Other
         parent: NO_NODE
-        measured: true
         modified: root_modified
     })
-    let _ = scan_fs_dir(mut ctx, 0u64, path, root_dev, options)
-    let nodes = ctx.nodes
+    let _ = scan_fs_dir(mut ctx, 0u64, path, root_dev, boundaries, options)
     let unreadable = ctx.unreadable
+    let errors = ctx.errors
+    let hardlinks = ctx.hardlinks
+    let nodes = ctx.nodes
     let tree = Tree {
         nodes
         root: 0
@@ -198,6 +293,8 @@ priv fn scan_fs(path: str, root_dev: u64, root_modified: i64, options: ScanOptio
         dedup_hardlinks: options.dedup_hardlinks
         metric: options.metric
         measured: true
+        errors
+        hardlinks
     }
     reproject_tree(mut tree, options)
     tree
@@ -208,11 +305,15 @@ priv fn scan_fs_dir(
     dir_id: u64,
     dir_path: str,
     root_dev: u64,
+    boundaries: [str],
     options: ScanOptions,
 ) -> (u64, u64, u64) needs { std.sys.Fs } {
     let entries = try { std.sys.Fs.list(dir_path)? } catch {
         std.sys.IoError { .. } => {
             ctx.unreadable += 1
+            if ctx.errors.len() < MAX_ERROR_DETAIL {
+                ctx.errors.push("${dir_path}: directory listing failed")
+            }
             []
         }
     }
@@ -225,12 +326,18 @@ priv fn scan_fs_dir(
         let meta = try { std.sys.Fs.lstat(child_path)? } catch {
             std.sys.IoError { .. } => {
                 ctx.unreadable += 1
+                if ctx.errors.len() < MAX_ERROR_DETAIL {
+                    ctx.errors.push("${child_path}: metadata unavailable")
+                }
                 continue
             }
         }
         let hidden = entry.hidden || entry.name.starts_with(".")
         if meta.kind == .Dir {
-            if options.one_filesystem && meta.dev != root_dev { continue }
+            if options.one_filesystem
+                && (meta.dev != root_dev || is_scan_boundary(boundaries, child_path) || is_virtual_dir_path(child_path)) {
+                continue
+            }
             let category = category_of_name(entry.name) ?? parent_category
             let child_id = ctx.nodes.len()
             ctx.nodes.push(Node {
@@ -242,11 +349,10 @@ priv fn scan_fs_dir(
                 category
                 parent: dir_id
                 hidden
-                measured: true
                 modified: timestamp_secs(meta.modified.ns)
             })
             ctx.nodes[dir_id].children.push(child_id)
-            let sub = scan_fs_dir(mut ctx, child_id, child_path, root_dev, options)
+            let sub = scan_fs_dir(mut ctx, child_id, child_path, root_dev, boundaries, options)
             ctx.nodes[child_id].allocated = sub.0
             ctx.nodes[child_id].apparent = sub.1
             ctx.nodes[child_id].raw_files = sub.2
@@ -270,6 +376,11 @@ priv fn scan_fs_dir(
             apparent = meta.len
         }
         let hardlinked = node_kind == .File && meta.nlink > 1u64
+        let link_slot = NO_LINK
+        if hardlinked {
+            link_slot = ctx.hardlinks.len().to_u32()
+            ctx.hardlinks.push((meta.dev, meta.inode, meta.inode_hi))
+        }
         let child_id = ctx.nodes.len()
         ctx.nodes.push(Node {
             name: entry.name.clone()
@@ -283,11 +394,7 @@ priv fn scan_fs_dir(
             apparent: apparent
             raw_files: files
             hidden
-            measured: true
-            hardlinked
-            link_dev: if hardlinked { meta.dev } else { 0u64 }
-            link_ino: if hardlinked { meta.inode } else { 0u64 }
-            link_ino_hi: if hardlinked { meta.inode_hi } else { 0u64 }
+            link_slot
             modified: timestamp_secs(meta.modified.ns)
         })
         ctx.nodes[dir_id].children.push(child_id)
@@ -301,167 +408,251 @@ priv fn scan_fs_dir(
     (total_alloc, total_apparent, total_files)
 }
 
-priv fn new_dir_part(name: str, category: Category, modified: i64) -> ScanPart {
-    let nodes: Vec<Node> = []
-    nodes.push(Node {
-        name: name.clone()
-        kind: .Dir
-        bytes: 0
-        files: 0
-        children: []
-        category
-        parent: NO_NODE
-        measured: true
-        modified
+priv fn record_batch_errors(
+    arena: view std.sync.Shared<std.sync.Mutex<Arena>>,
+    count: u64,
+    move messages: Vec<str>,
+) {
+    if count == 0u64 && messages.is_empty() { return }
+    std.sync.Shared.with_mutex(arena, |mut a: Arena| {
+        a.unreadable += count
+        for msg in move messages {
+            if a.errors.len() >= MAX_ERROR_DETAIL { break }
+            a.errors.push(msg)
+        }
     })
-    ScanPart { nodes, unreadable: 0 }
 }
 
-priv fn scan_child_part(
+priv fn record_error(
+    arena: view std.sync.Shared<std.sync.Mutex<Arena>>,
+    path: str,
+    detail: str,
+) {
+    let messages: Vec<str> = []
+    messages.push("${path}: ${detail}")
+    record_batch_errors(arena, 1u64, move messages)
+}
+
+priv fn scan_child_dir(
     parent: std.os.BorrowedDirFd,
     child: DirChild,
     root_dev: u64,
+    boundaries: [str],
     options: ScanOptions,
-) -> ScanPart needs { std.os.Libc, std.tasks.Tasks } {
-    let part = new_dir_part(child.name, child.category, child.modified)
-    part.nodes[0].hidden = child.hidden
+    arena: view std.sync.Shared<std.sync.Mutex<Arena>>,
+) needs { std.os.Libc, std.tasks.Tasks } {
     let dir = try { std.os.BorrowedDirFd.open_dir_at_nofollow(parent, child.name)? } catch {
         std.os.Errno { .. } => {
-            part.unreadable += 1
-            return part
-        }
-    }
-    defer std.os.DirFd.close_quiet(move dir)
-    scan_dir_into(std.os.DirFd.borrow_dir(dir), mut part, root_dev, options)
-    part
-}
-
-priv fn scan_dir_into(
-    dir: std.os.BorrowedDirFd,
-    mut part: ScanPart,
-    root_dev: u64,
-    options: ScanOptions,
-) needs { std.os.Libc, std.tasks.Tasks } {
-    let entries = try { std.os.BorrowedDirFd.list_dir(dir)? } catch {
-        std.os.Errno { .. } => {
-            part.unreadable += 1
+            record_error(arena, child.path, "cannot open directory")
             return
         }
     }
-    let n = entries.len()
-    if n == 0u64 { return }
-    let stats: Vec<std.sys.CStat> = []
-    if n >= PAR_MIN_ENTRIES {
-        stats = std.tasks.par_map(entries, |e|
-            std.os.BorrowedDirFd.fstatat(dir, e.name, std.os.AT_SYMLINK_NOFOLLOW) ?? std.sys.zero_stat())
-    } else {
-        for i in 0..n {
-            let st = std.os.BorrowedDirFd.fstatat(dir, entries[i].name, std.os.AT_SYMLINK_NOFOLLOW) ?? std.sys.zero_stat()
-            stats.push(st)
+    defer std.os.DirFd.close_quiet(move dir)
+    scan_dir_into(dir, child.id, child.path, root_dev, boundaries, options, arena)
+}
+
+priv fn scan_dir_into(
+    dir: view std.os.DirFd,
+    dir_id: u64,
+    dir_path: str,
+    root_dev: u64,
+    boundaries: [str],
+    options: ScanOptions,
+    arena: view std.sync.Shared<std.sync.Mutex<Arena>>,
+) needs { std.os.Libc, std.tasks.Tasks } {
+    let bdir = std.os.DirFd.borrow_dir(dir)
+    let dirs = read_dir_into(dir, bdir, dir_id, dir_path, root_dev, boundaries, options, arena)
+    if dirs.len() > 1u64 {
+        std.tasks.par_for(dirs, |child| {
+            scan_child_dir(bdir, child, root_dev, boundaries, options, arena)
+        })
+    } else if dirs.len() == 1u64 {
+        let child = dirs[0]
+        scan_child_dir(bdir, child, root_dev, boundaries, options, arena)
+    }
+}
+
+priv fn read_dir_into(
+    dir: view std.os.DirFd,
+    bdir: std.os.BorrowedDirFd,
+    dir_id: u64,
+    dir_path: str,
+    root_dev: u64,
+    boundaries: [str],
+    options: ScanOptions,
+    arena: view std.sync.Shared<std.sync.Mutex<Arena>>,
+) -> Vec<DirChild> needs { std.os.Libc, std.tasks.Tasks } {
+    let parent_category = std.sync.Shared.with_mutex(arena, |mut a: Arena| a.nodes[dir_id].category)
+    let cur = std.os.DirCursor.new()
+    let buf = std.bytes.Bytes.with_capacity(65536u64)
+    let names: Vec<BatchName> = []
+    let dirs: Vec<DirChild> = []
+    let local_unreadable: u64 = 0
+    let local_errors: Vec<str> = []
+    let done = false
+    while !done {
+        let got: Option<std.os.RawDirent> = try { std.os.DirCursor.next(mut cur, dir, mut buf, 65536u64)? } catch {
+            std.os.Errno { .. } => {
+                local_unreadable += 1u64
+                if local_errors.len() < MAX_ERROR_DETAIL {
+                    local_errors.push("${dir_path}: directory listing failed")
+                }
+                .None
+            }
+        }
+        if got is .Some(raw) {
+            let bytes = buf.view_range(raw.name_off, raw.name_off + raw.name_len)
+            let decoded: Option<str> = try {
+                let name = std.text.from_utf8_slice(bytes)?
+                .Some(name)
+            } catch {
+                std.Malformed { .. } => .None
+            }
+            if decoded is .Some(name) {
+                names.push(BatchName { name, hidden: raw.hidden || name.starts_with(".") })
+            }
+            if names.len() >= META_BATCH {
+                process_batch(bdir, dir_id, dir_path, root_dev, boundaries, options, parent_category, names, mut dirs, arena, mut local_unreadable, mut local_errors)
+                names.clear()
+            }
+        } else {
+            done = true
         }
     }
-    let parent_category = part.nodes[0].category
-    let dirs: Vec<DirChild> = []
+    if names.len() > 0u64 {
+        process_batch(bdir, dir_id, dir_path, root_dev, boundaries, options, parent_category, names, mut dirs, arena, mut local_unreadable, mut local_errors)
+        names.clear()
+    }
+    record_batch_errors(arena, local_unreadable, move local_errors)
+    dirs
+}
+
+priv fn process_batch(
+    bdir: std.os.BorrowedDirFd,
+    dir_id: u64,
+    dir_path: str,
+    root_dev: u64,
+    boundaries: [str],
+    options: ScanOptions,
+    parent_category: Category,
+    names: [BatchName],
+    mut dirs: Vec<DirChild>,
+    arena: view std.sync.Shared<std.sync.Mutex<Arena>>,
+    mut local_unreadable: u64,
+    mut local_errors: Vec<str>,
+) needs { std.os.Libc, std.tasks.Tasks } {
+    let n = names.len()
+    if n == 0u64 { return }
+    let stats: Vec<std.sys.CStat> = if n >= PAR_MIN_ENTRIES {
+        std.tasks.par_map(names, |entry|
+            std.os.BorrowedDirFd.fstatat(bdir, entry.name, std.os.AT_SYMLINK_NOFOLLOW) ?? std.sys.zero_stat())
+    } else {
+        let out: Vec<std.sys.CStat> = Vec.with_capacity(n)
+        for entry in names {
+            out.push(std.os.BorrowedDirFd.fstatat(bdir, entry.name, std.os.AT_SYMLINK_NOFOLLOW) ?? std.sys.zero_stat())
+        }
+        out
+    }
+    let batch_nodes: Vec<Node> = Vec.with_capacity(n)
+    let batch_dirs: Vec<BatchDir> = []
+    let batch_links: Vec<(u64, u64, u64, u64)> = []
     for i in 0..n {
         let st = stats[i]
+        let name = names[i].name
         if std.sys.stat_mode(st) == 0 {
-            part.unreadable += 1
+            local_unreadable += 1u64
+            if local_errors.len() < MAX_ERROR_DETAIL {
+                local_errors.push("${std.path.join(dir_path, name)}: metadata unavailable")
+            }
             continue
         }
         let meta = std.sys.stat_meta(st)
-        let name = entries[i].name
-        let hidden = entries[i].hidden || name.starts_with(".")
+        let hidden = names[i].hidden
         if meta.kind == .Dir {
-            if options.one_filesystem && meta.dev != root_dev { continue }
+            let child_path = std.path.join(dir_path, name)
+            if options.one_filesystem
+                && (meta.dev != root_dev || is_scan_boundary(boundaries, child_path) || is_virtual_dir_path(child_path)) {
+                continue
+            }
             let category = category_of_name(name) ?? parent_category
-            dirs.push(DirChild { name: name.clone(), category, hidden, modified: timestamp_secs(meta.modified.ns) })
+            let local = batch_nodes.len()
+            batch_nodes.push(Node {
+                name: name.clone()
+                kind: .Dir
+                bytes: 0
+                files: 0
+                children: []
+                category
+                parent: dir_id
+                hidden
+                modified: timestamp_secs(meta.modified.ns)
+            })
+            batch_dirs.push(BatchDir { local, name: name.clone(), path: child_path })
             continue
         }
         let alloc: u64 = 0
-        let apparent: u64 = 0
-        let files: u64 = 0
         let blocks = std.sys.stat_blocks(st)
         if blocks > 0 {
-            alloc = blocks.to_u64() * 512
+            alloc = blocks.to_u64() * 512u64
         }
-        apparent = meta.len
+        let apparent = meta.len
         let node_kind = Kind.Other
+        let files = 0u64
         if meta.kind == .File {
             node_kind = .File
-            files = 1
+            files = 1u64
         } else if meta.kind == .Symlink {
             node_kind = .Link
         }
-        let hardlinked = node_kind == .File && meta.nlink > 1u64
-        let child_id = part.nodes.len()
-        part.nodes.push(Node {
+        let local = batch_nodes.len()
+        batch_nodes.push(Node {
             name: name.clone()
             kind: node_kind
             bytes: 0
             files: 0
             children: []
             category: parent_category
-            parent: 0
+            parent: dir_id
             allocated: alloc
             apparent: apparent
             raw_files: files
             hidden
-            measured: true
-            hardlinked
-            link_dev: if hardlinked { meta.dev } else { 0u64 }
-            link_ino: if hardlinked { meta.inode } else { 0u64 }
-            link_ino_hi: if hardlinked { meta.inode_hi } else { 0u64 }
             modified: timestamp_secs(meta.modified.ns)
         })
-        part.nodes[0].children.push(child_id)
-    }
-
-    let child_parts: Vec<ScanPart> = []
-    if n >= PAR_MIN_ENTRIES && dirs.len() > 1u64 {
-        child_parts = std.tasks.par_map(dirs, |c| scan_child_part(dir, c, root_dev, options))
-    } else {
-        for i in 0..dirs.len() {
-            let cp = scan_child_part(dir, dirs[i], root_dev, options)
-            child_parts.push(move cp)
+        if node_kind == .File && meta.nlink > 1u64 {
+            batch_links.push((local, meta.dev, meta.inode, meta.inode_hi))
         }
     }
-    while child_parts.len() > 0u64 {
-        let cp = child_parts.pop() ?? ScanPart { nodes: [], unreadable: 0 }
-        merge_part(mut part, move cp)
-    }
+    if batch_nodes.is_empty() { return }
+    let committed = commit_batch(arena, dir_id, move batch_nodes, move batch_dirs, move batch_links)
+    dirs.append_move(move committed)
 }
 
-priv fn merge_part(mut parent: ScanPart, move child: ScanPart) {
-    let offset = parent.nodes.len()
-    let child_count = child.nodes.len()
-    for j in 0..child_count {
-        let cn = child.nodes[j]
-        let node_parent = if j == 0u64 { 0u64 } else { cn.parent + offset }
-        let kids: Vec<u64> = []
-        for k in cn.children { kids.push(k + offset) }
-        parent.nodes.push(Node {
-            name: cn.name.clone()
-            kind: cn.kind
-            bytes: cn.bytes
-            files: cn.files
-            children: kids
-            category: cn.category
-            parent: node_parent
-            allocated: cn.allocated
-            apparent: cn.apparent
-            raw_files: cn.raw_files
-            hidden: cn.hidden
-            measured: cn.measured
-            hardlinked: cn.hardlinked
-            link_dev: cn.link_dev
-            link_ino: cn.link_ino
-            link_ino_hi: cn.link_ino_hi
-            reclaim: cn.reclaim
-            modified: cn.modified
-        })
-    }
-    parent.nodes[0].children.push(offset)
-    parent.unreadable += child.unreadable
+priv fn commit_batch(
+    arena: view std.sync.Shared<std.sync.Mutex<Arena>>,
+    dir_id: u64,
+    move batch_nodes: Vec<Node>,
+    move batch_dirs: Vec<BatchDir>,
+    move batch_links: Vec<(u64, u64, u64, u64)>,
+) -> Vec<DirChild> {
+    std.sync.Shared.with_mutex(arena, |mut a: Arena| {
+        let base = a.nodes.len()
+        for rec in move batch_links {
+            let slot = a.hardlinks.len()
+            a.hardlinks.push((rec.1, rec.2, rec.3))
+            batch_nodes[rec.0].link_slot = slot.to_u32()
+        }
+        let count = batch_nodes.len()
+        for i in 0..count {
+            a.nodes[dir_id].children.push(base + i)
+        }
+        a.nodes.append_move(move batch_nodes)
+        let out: Vec<DirChild> = Vec.with_capacity(batch_dirs.len())
+        for d in move batch_dirs {
+            out.push(DirChild { id: base + d.local, name: d.name, path: d.path })
+        }
+        out
+    })
 }
 
 pub fn metric_value(tree: Tree, node: u64) -> u64 {
@@ -543,16 +734,20 @@ priv fn project_node(
     let raw_files = tree.nodes[node_id].raw_files
     let effective_alloc: u64 = tree.nodes[node_id].allocated
     let effective_apparent: u64 = tree.nodes[node_id].apparent
-    if options.dedup_hardlinks && kind == .File && tree.nodes[node_id].hardlinked {
-        let key = LinkKey {
-            dev: tree.nodes[node_id].link_dev
-            ino: tree.nodes[node_id].link_ino
-            ino_hi: tree.nodes[node_id].link_ino_hi
-        }
-        let fresh = seen.insert(key)
-        if !fresh {
-            effective_alloc = 0
-            effective_apparent = 0
+    if options.dedup_hardlinks && kind == .File && tree.nodes[node_id].link_slot != NO_LINK {
+        let slot = tree.nodes[node_id].link_slot.to_u64()
+        if slot < tree.hardlinks.len() {
+            let link = tree.hardlinks[slot]
+            let key = LinkKey {
+                dev: link.0
+                ino: link.1
+                ino_hi: link.2
+            }
+            let fresh = seen.insert(key)
+            if !fresh {
+                effective_alloc = 0
+                effective_apparent = 0
+            }
         }
     }
     let bytes = if options.apparent { effective_apparent } else { effective_alloc }
