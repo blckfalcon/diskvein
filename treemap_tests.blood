@@ -136,6 +136,29 @@ test "layout ranks and skips zero values by active metric" {
     assert tiles[1].node == 1u64
 }
 
+test "view transform projects, unprojects, zooms about a point, and clamps" {
+    let area = Rect { x: 0.0, y: 0.0, w: 800.0, h: 500.0 }
+    let base = Rect { x: 100.0, y: 50.0, w: 200.0, h: 100.0 }
+    let identity = View.identity()
+    assert identity.is_identity()
+    let same = identity.project(base)
+    assert same.x == base.x && same.y == base.y && same.w == base.w && same.h == base.h
+
+    let zoomed = identity.zoomed_at(400.0, 250.0, 2.0, VIEW_MAX_SCALE)
+    assert zoomed.scale == 2.0
+    let (bx, by) = zoomed.unproject(400.0, 250.0)
+    assert std.f32.abs(bx - 400.0) < 0.01 && std.f32.abs(by - 250.0) < 0.01
+    let p = zoomed.project(Rect { x: bx, y: by, w: 0.0, h: 0.0 })
+    assert std.f32.abs(p.x - 400.0) < 0.01 && std.f32.abs(p.y - 250.0) < 0.01
+
+    let clamped = View { scale: 2.0, origin_x: -50.0, origin_y: 999.0 }.clamped(area)
+    assert clamped.origin_x == 0.0
+    assert std.f32.abs(clamped.origin_y - 250.0) < 0.01
+    let maxed = zoomed.zoomed_at(400.0, 250.0, 100.0, VIEW_MAX_SCALE).clamped(area)
+    assert maxed.scale <= VIEW_MAX_SCALE
+    assert maxed.scale >= VIEW_MIN_SCALE
+}
+
 test "layout merges the tail into Others" {
     let nodes: Vec<Node> = [
         Node { name: "root", kind: .Dir, bytes: 0, files: 0, children: [], category: .Other }

@@ -2,6 +2,23 @@ namespace diskvein
 
 pub const AGE_LIMITS: [i64; 5] = [7, 30, 182, 365, 9223372036854775807]
 
+pub const FONT_TITLE: f32 = 13.0
+pub const FONT_BODY: f32 = 12.0
+pub const FONT_CONTROL: f32 = 11.5
+pub const FONT_CAPTION: f32 = 10.5
+pub const FONT_SMALL: f32 = 10.0
+pub const FONT_HOTKEY: f32 = 9.5
+
+pub fn label_ink() -> ui.Color { ui.Color.srgb(232, 232, 236, 1.0) }
+
+pub fn hover_ring_color() -> ui.Color { ui.Color.srgb(255, 255, 255, 0.9) }
+
+pub fn mark_ring_color() -> ui.Color { ui.Color.srgb(250, 190, 60, 0.95) }
+
+pub fn covered_ring_color() -> ui.Color { ui.Color.srgb(150, 130, 80, 0.65) }
+
+pub fn match_ring_color() -> ui.Color { ui.Color.srgb(125, 211, 252, 0.95) }
+
 pub fn category_hue(cat: Category) -> (f64, f64) {
     match cat {
         .Code => (0.605, 1.0)

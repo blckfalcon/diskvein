@@ -39,7 +39,21 @@ pub enum Msg {
     FocusFilter
     ToggleInsights
     CloseInsights
+    SetView { view: View }
+    ZoomIn
+    ZoomOut
+    ResetView
+    ToggleMenu
+    CloseMenu
+    MenuAction { index: u64 }
+    PanStart { x: f32, y: f32, view: View }
+    PanMove { x: f32, y: f32, area: Rect }
+    PanEnd
+    PanCancel
 }
+
+pub const APP_MENU_LABELS: [str; 7] = ["Open folder", "Rescan", "Zoom in", "Zoom out", "Reset view", "Help", "Quit"]
+pub const APP_MENU_KEYS: [str; 7] = ["V", "R", "+", "-", "0", "?", "Q"]
 
 @derive(Copy, Eq, Show)
 pub enum Dir { Left, Right, Up, Down }
@@ -89,6 +103,12 @@ pub struct State {
     pub top_folders: Vec<u64> = []
     pub reclaim_bytes: u64 = 0
     pub reclaim_count: u64 = 0
+    pub view: View = View {}
+    pub menu_open: bool = false
+    pub panning: bool = false
+    pub pan_start_x: f32 = 0.0
+    pub pan_start_y: f32 = 0.0
+    pub pan_start_view: View = View {}
 }
 
 pub fn default_location() -> str needs { std.sys.Env } {
@@ -172,16 +192,17 @@ pub fn details_text(tree: Tree, node: u64) -> str {
 
 pub fn draw(s: State, mut v: ui.View<Msg>) {
     let t = ui.Theme.dark()
+    let vw = v.width()
+    let vh = v.height()
+    let menu_bar_h: f32 = if vh >= 180.0 { 28.0 } else { 0.0 }
     let bar_h: f32 = 46.0
     let crumb_h: f32 = 28.0
     let footer_h: f32 = if s.scanning { 72.0 } else { 54.0 }
     let help_h: f32 = if s.show_help { 92.0 } else { 0.0 }
-    let vw = v.width()
-    let vh = v.height()
     let options_h: f32 = if vh >= 220.0 { 30.0 } else { 0.0 }
     let legend_h: f32 = if vh >= 240.0 { 22.0 } else { 0.0 }
     let search_h: f32 = if vh >= 260.0 { 30.0 } else { 0.0 }
-    let used_h = bar_h + options_h + legend_h + search_h + crumb_h + footer_h + help_h
+    let used_h = menu_bar_h + bar_h + options_h + legend_h + search_h + crumb_h + footer_h + help_h
     let mosaic_h = if vh > used_h { vh - used_h } else { 0.0 }
     let panel_w: f32 = if s.review.is_closed() { 0.0 } else { 300.0 }
     let insight_w: f32 = if s.insights_open && s.review.is_closed() && !s.location_open { 300.0 } else { 0.0 }
@@ -190,9 +211,11 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     let mosaic_w = if vw > side_w { vw - side_w } else { 0.0 }
     let vr = view_root_of(s)
     let area = Rect { x: 0.0, y: 0.0, w: mosaic_w, h: mosaic_h }
+    let view = s.view.clamped(area)
     let tiles = layout(s.tree, vr, area, LayoutOptions {})
 
     let root_st = v.style(ui.Style { bg: .Some(t.bg) })
+    let menu_bar_st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets { left: 4.0, top: 2.0, right: 14.0, bottom: 2.0 } })
     let bar_st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(14.0, 4.0) })
     let track_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(70, 74, 82, 0.7)) })
     let crumb_st = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.xy(14.0, 3.0) })
@@ -203,24 +226,24 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     let panel_st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.all(12.0) })
     let title_st = v.style(ui.Style {
         color: .Some(t.text)
-        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+        font: ui.Font.sized(FONT_TITLE, ui.FACE_MEDIUM)
     })
     let muted_st = v.style(ui.Style {
         color: .Some(t.muted)
-        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        font: ui.Font.sized(FONT_BODY, ui.FACE_REGULAR)
     })
     let meter_st = v.style(ui.Style {
         color: .Some(t.muted)
-        font: ui.Font.sized(10.0, ui.FACE_REGULAR)
+        font: ui.Font.sized(FONT_SMALL, ui.FACE_REGULAR)
     })
-    let mosaic_st = v.style(ui.Style { bg: .Some(t.bg) })
-    let label_font = ui.Font.sized(12.0, ui.FACE_MEDIUM)
-    let label_color = ui.Color.srgb(232, 232, 236, 1.0)
-    let hover_ring = ui.Color.srgb(255, 255, 255, 0.9)
+    let mosaic_st = v.style(ui.Style { bg: .Some(t.bg), clip_children: true })
+    let label_font = ui.Font.sized(FONT_BODY, ui.FACE_MEDIUM)
+    let label_color = label_ink()
+    let hover_ring = hover_ring_color()
     let select_ring = t.accent
-    let mark_ring = ui.Color.srgb(250, 190, 60, 0.95)
-    let covered_ring = ui.Color.srgb(150, 130, 80, 0.65)
-    let match_ring = ui.Color.srgb(125, 211, 252, 0.95)
+    let mark_ring = mark_ring_color()
+    let covered_ring = covered_ring_color()
+    let match_ring = match_ring_color()
 
     let marked_suffix = if s.marks.is_empty() { "" } else { "    ${s.marks.len()} marked" }
     let title = "${s.path}    ${human_bytes(s.tree.total_bytes)}    ${human_count(s.tree.total_files)} files$marked_suffix"
@@ -230,6 +253,18 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     let details = if detail_node is .Some(n) { details_text(s.tree, n) } else { "" }
 
     v.col("root", ui.Box { h: .Fill, style: root_st }) { mut v =>
+        if menu_bar_h > 0.0 {
+            v.row("menu_bar", ui.Box { h: .Fixed(menu_bar_h), style: menu_bar_st, align: .Center, gap: 6.0 }) { mut v =>
+                draw_menu_button(mut v, s.menu_open, t)
+                if s.menu_open {
+                    v.row("app_menu", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                        for i in 0..APP_MENU_LABELS.len() {
+                            draw_option_button(mut v, "menu_${i}", APP_MENU_LABELS[i], APP_MENU_KEYS[i], false, .MenuAction { index: i }, t)
+                        }
+                    }
+                }
+            }
+        }
         v.col("bar", ui.Box { h: .Fixed(bar_h), style: bar_st, gap: 1.0 }) { mut v =>
             v.text("title", title, title_st)
             draw_space_meter(mut v, s, vw, track_st, meter_st)
@@ -268,7 +303,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         if s.show_help {
             v.col("help", ui.Box { h: .Fixed(help_h), style: footer_st, gap: 2.0 }) { mut v =>
                 v.text("help_keys", "? toggle help   q / Cmd+Q / Ctrl+Q quit   Esc / Backspace up   Home scan root", muted_st)
-                v.text("help_nav", "Arrows select tiles   Click to zoom/select   Enter open/confirm   v location   / filter", muted_st)
+                v.text("help_nav", "Arrows select tiles   Click to zoom/select   Enter open/confirm   v location   / filter   Wheel zoom   Wheel-drag pan   + / - zoom   0 reset", muted_st)
                 v.text("help_mark", "Space marks   c review   r rescan   d apparent   i hidden   h links   m metric   a age   w worth a look", muted_st)
             }
         }
@@ -280,6 +315,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 let has_marks = !s.marks.is_empty()
                 let hatch_lines: Vec<(f32, f32, f32, f32)> = []
                 for tile in tiles {
+                    let rect = view.project(tile.rect)
                     let mstate = if tile.others {
                         if s.filter is .Some(_) { MatchState.Out } else { MatchState.Kept }
                     } else {
@@ -305,16 +341,16 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                         _ => base_fill
                     }
                     let _ = v.paint_rect(ui.PaintRect {
-                        at: ui.Rect.new(tile.rect.x, tile.rect.y, tile.rect.w, tile.rect.h)
+                        at: ui.Rect.new(rect.x, rect.y, rect.w, rect.h)
                         fill
                     })
                     if !tile.others {
                         let n = s.tree.nodes[tile.node]
                         if !s.age_mode && tile.depth == 0 && !(mstate is .Out) {
-                            let strip_h = std.f32.min(2.0, tile.rect.h)
+                            let strip_h = std.f32.min(2.0, rect.h)
                             if strip_h > 0.0 {
                                 let _ = v.paint_rect(ui.PaintRect {
-                                    at: ui.Rect.new(tile.rect.x, tile.rect.y, tile.rect.w, strip_h)
+                                    at: ui.Rect.new(rect.x, rect.y, rect.w, strip_h)
                                     fill: category_accent(n.category)
                                 })
                             }
@@ -325,26 +361,27 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                                 is_marked(s.marks, path) || is_covered(s.marks, path)
                             } else { false }
                             if !skip {
-                                for seg in hatch_segments_for(tile.rect) { hatch_lines.push(seg) }
+                                for seg in hatch_segments_for(rect) { hatch_lines.push(seg) }
                             }
                         }
                     }
                 }
                 for tile in tiles {
                     if tile.others { continue }
+                    let rect = view.project(tile.rect)
                     let mstate = node_match_state(s.tree, s.filter, tile.node)
                     if has_marks {
                         let path = node_path(s.tree, tile.node) ?? ""
                         if is_marked(s.marks, path) {
                             let _ = v.paint_rect(ui.PaintRect {
-                                at: ui.Rect.new(tile.rect.x, tile.rect.y, tile.rect.w, tile.rect.h)
+                                at: ui.Rect.new(rect.x, rect.y, rect.w, rect.h)
                                 fill: ui.Color.clear()
                                 border_w: 2.0
                                 border_color: mark_ring
                             })
                         } else if is_covered(s.marks, path) {
                             let _ = v.paint_rect(ui.PaintRect {
-                                at: ui.Rect.new(tile.rect.x, tile.rect.y, tile.rect.w, tile.rect.h)
+                                at: ui.Rect.new(rect.x, rect.y, rect.w, rect.h)
                                 fill: ui.Color.clear()
                                 border_w: 1.0
                                 border_color: covered_ring
@@ -353,7 +390,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                     }
                     if mstate is .Match {
                         let _ = v.paint_rect(ui.PaintRect {
-                            at: ui.Rect.new(tile.rect.x, tile.rect.y, tile.rect.w, tile.rect.h)
+                            at: ui.Rect.new(rect.x, rect.y, rect.w, rect.h)
                             fill: ui.Color.clear()
                             border_w: 2.0
                             border_color: match_ring
@@ -361,7 +398,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                     }
                     if s.selected is .Some(sel) && sel == tile.node {
                         let _ = v.paint_rect(ui.PaintRect {
-                            at: ui.Rect.new(tile.rect.x, tile.rect.y, tile.rect.w, tile.rect.h)
+                            at: ui.Rect.new(rect.x, rect.y, rect.w, rect.h)
                             fill: ui.Color.clear()
                             border_w: 2.5
                             border_color: select_ring
@@ -369,7 +406,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                     }
                     if s.hover is .Some(hov) && hov == tile.node {
                         let _ = v.paint_rect(ui.PaintRect {
-                            at: ui.Rect.new(tile.rect.x, tile.rect.y, tile.rect.w, tile.rect.h)
+                            at: ui.Rect.new(rect.x, rect.y, rect.w, rect.h)
                             fill: ui.Color.clear()
                             border_w: 2.0
                             border_color: hover_ring
@@ -377,26 +414,27 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                     }
                 }
                 for tile in tiles {
-                    if tile.others || tile.rect.w < 18.0 || tile.rect.h < 12.0 { continue }
+                    let rect = view.project(tile.rect)
+                    if tile.others || rect.w < 18.0 || rect.h < 12.0 { continue }
+                    let projected_header: Option<Rect> = match tile.header {
+                        .Some(h) => .Some(view.project(h))
+                        .None => .None
+                    }
                     let mstate = node_match_state(s.tree, s.filter, tile.node)
                     let node = s.tree.nodes[tile.node]
                     let label = node.name.clone()
                     let size = ""
-                    if tile.rect.w >= 130.0 {
+                    if rect.w >= 130.0 {
                         size = short_value(s.tree, tile.node)
                         label.push("  ")
                         label.push(size)
                     }
-                    let lx = tile.rect.x + 4.0
-                    let ly = tile.rect.y + 2.0
-                    let lw = tile.rect.w - 8.0
-                    let lh: f32 = 16.0
-                    if tile.header is .Some(h) {
-                        lx = h.x + 4.0
-                        ly = h.y + 2.0
-                        lw = h.w - 8.0
-                        lh = h.h - 4.0
-                    }
+                    let box = label_box(rect, projected_header)
+                    let lx = box.x
+                    let ly = box.y
+                    let lw = box.w
+                    let lh = box.h
+                    if lw <= 0.0 || lh <= 0.0 { continue }
                     let full_w = v.measure_text(label, label_font)
                     let text_to_paint: Option<str> = if label_fits(full_w, lw, lh) {
                         .Some(label)
@@ -455,7 +493,8 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             }
             let hit_tiles = tiles.clone()
             let current_hover = s.hover
-            v.on_input(|move e| input_reply(hit_tiles.view_of(), move e, current_hover))
+            let panning = s.panning
+            v.on_input(|move e| input_reply_pointer(hit_tiles.view_of(), move e, current_hover, view, area, panning))
             if s.insights_open && s.review.is_closed() && !s.location_open {
                 draw_insights_panel(mut v, s, insight_w, mosaic_h, panel_st, title_st, muted_st, t)
             }
@@ -512,6 +551,12 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         v.key(.Char { ch: 119u32 }, ui.Mods {}, .ToggleInsights)
         v.key(.Char { ch: 111u32 }, ui.Mods { cmd: true }, .OpenLocation)
         v.key(.Char { ch: 111u32 }, ui.Mods { ctrl: true }, .OpenLocation)
+        v.key(.Char { ch: 114u32 }, ui.Mods { cmd: true }, .Rescan)
+        v.key(.Char { ch: 114u32 }, ui.Mods { ctrl: true }, .Rescan)
+        v.key(.Char { ch: 45u32 }, ui.Mods {}, .ZoomOut)
+        v.key(.Char { ch: 61u32 }, ui.Mods {}, .ZoomIn)
+        v.key(.Char { ch: 43u32 }, ui.Mods {}, .ZoomIn)
+        v.key(.Char { ch: 48u32 }, ui.Mods {}, .ResetView)
         v.key(.Char { ch: 112u32 }, ui.Mods {}, .SetMode { mode: .Permanent })
         v.key(.Char { ch: 116u32 }, ui.Mods {}, .SetMode { mode: .Trash })
         v.key(.Char { ch: 113u32 }, ui.Mods {}, .Quit)
@@ -538,14 +583,14 @@ priv fn draw_search_bar(
             border_w: 1.0
             border: .Some(ui.Color.srgb(42, 42, 48, 1.0))
             hover_border: .Some(ui.Color.srgb(63, 63, 70, 1.0))
-            pressed_border: .Some(ui.Color.srgb(220, 38, 38, 0.65))
+            pressed_border: .Some(t.accent.with_alpha(0.65))
             color: .Some(t.text)
         })
         v.text("search_label", "Find", muted_st)
         v.field("filter_query", "Filter by name", s.filter_query, ui.FieldSpec {
             w: .Fixed(300.0)
             h: .Fixed(24.0)
-            font: .Some(ui.Font.sized(11.5, ui.FACE_REGULAR))
+            font: .Some(ui.Font.sized(FONT_CONTROL, ui.FACE_REGULAR))
             style: field_st
         }, |move value| .FilterQuery { value })
         let summary = filter_summary(s.filter)
@@ -573,7 +618,7 @@ priv fn draw_list_row(
     move msg: Msg,
     t: ui.Theme,
 ) {
-    let accent = ui.Color.srgb(220, 38, 38, 1.0)
+    let accent = t.accent
     let bg = if selected { ui.Color.over_srgb(t.surface, accent, 0.14) } else { ui.Color.srgb(24, 24, 27, 0.7) }
     let hover_bg = if selected { ui.Color.over_srgb(t.surface, accent, 0.20) } else { ui.Color.srgb(31, 31, 36, 1.0) }
     let border = if selected { accent.with_alpha(0.7) } else { ui.Color.srgb(44, 44, 50, 1.0) }
@@ -591,11 +636,11 @@ priv fn draw_list_row(
     })
     let name_st = v.style(ui.Style {
         color: .Some(t.text)
-        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        font: ui.Font.sized(FONT_BODY, ui.FACE_MEDIUM)
     })
     let detail_st = v.style(ui.Style {
         color: .Some(t.muted)
-        font: ui.Font.sized(10.5, ui.FACE_REGULAR)
+        font: ui.Font.sized(FONT_CAPTION, ui.FACE_REGULAR)
     })
     let badge_st = v.style(ui.Style {
         bg: .Some(if selected { ui.Color.over_srgb(t.surface, accent, 0.24) } else { ui.Color.srgb(24, 24, 27, 1.0) })
@@ -606,7 +651,7 @@ priv fn draw_list_row(
     })
     let badge_text_st = v.style(ui.Style {
         color: .Some(if selected { ui.Color.srgb(254, 226, 226, 1.0) } else { t.text })
-        font: ui.Font.sized(10.0, ui.FACE_MEDIUM)
+        font: ui.Font.sized(FONT_SMALL, ui.FACE_MEDIUM)
     })
     let label = if row.detail.is_empty() {
         if row.badge.is_empty() { row.name.clone() } else { "${row.name}  ${row.badge}" }
@@ -673,7 +718,7 @@ priv fn draw_insights_panel(
 }
 
 priv fn draw_hotkey_badge(mut v: ui.View<Msg>, key: str, letter: str, active: bool, theme: ui.Theme) {
-    let accent = ui.Color.srgb(220, 38, 38, 1.0)
+    let accent = theme.accent
     let bg = if active { accent.with_alpha(0.35) } else { ui.Color.srgb(39, 39, 45, 0.85) }
     let border = if active { accent.with_alpha(0.85) } else { ui.Color.srgb(82, 82, 91, 0.75) }
     let fg = if active { ui.Color.srgb(254, 202, 202, 1.0) } else { theme.muted }
@@ -684,7 +729,7 @@ priv fn draw_hotkey_badge(mut v: ui.View<Msg>, key: str, letter: str, active: bo
         radius: 4.0
     })
     let letter_st = v.style(ui.Style {
-        font: ui.Font.sized(9.5, ui.FACE_MONO)
+        font: ui.Font.sized(FONT_HOTKEY, ui.FACE_MONO)
         text_trim: .Cap
         color: .Some(fg)
     })
@@ -703,7 +748,7 @@ priv fn draw_option_button(
     move msg: Msg,
     theme: ui.Theme,
 ) {
-    let accent = ui.Color.srgb(220, 38, 38, 1.0)
+    let accent = theme.accent
     let chip = ui.Color.srgb(24, 24, 27, 1.0)
     let chip_hi = ui.Color.srgb(31, 31, 36, 1.0)
     let bg = if active { ui.Color.over_srgb(theme.surface, accent, 0.22) } else { chip }
@@ -723,7 +768,7 @@ priv fn draw_option_button(
         pressed_border: .Some(accent.with_alpha(0.8))
     })
     let label_st = v.style(ui.Style {
-        font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
+        font: ui.Font.sized(FONT_CONTROL, ui.FACE_MEDIUM)
         text_trim: .Cap
         color: .Some(fg)
         hover_color: .Some(hover_fg)
@@ -801,8 +846,35 @@ priv fn draw_caret_icon(mut v: ui.View<Msg>, key: str, ink: ui.Color, up: bool) 
     v.decorative()
 }
 
+priv fn draw_menu_button(mut v: ui.View<Msg>, open: bool, theme: ui.Theme) {
+    let accent = theme.accent
+    let chip = ui.Color.srgb(27, 27, 32, 1.0)
+    let chip_hi = ui.Color.srgb(35, 35, 41, 1.0)
+    let bg = if open { ui.Color.over_srgb(theme.surface, accent, 0.22) } else { chip }
+    let hover_bg = if open { ui.Color.over_srgb(theme.surface, accent, 0.30) } else { chip_hi }
+    let border = if open { accent.with_alpha(0.7) } else { theme.border }
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(9.0, 0.0)
+        radius: 5.0
+        bg: .Some(bg)
+        hover_bg: .Some(hover_bg)
+        pressed_bg: .Some(ui.Color.over_srgb(hover_bg, accent, 0.12))
+        border_w: 1.0
+        border: .Some(border)
+        hover_border: .Some(if open { accent } else { theme.muted })
+        pressed_border: .Some(accent.with_alpha(0.8))
+        color: .Some(if open { theme.text } else { theme.muted })
+        hover_color: .Some(theme.text)
+        pressed_color: .Some(theme.text)
+        font: ui.Font.sized(FONT_CONTROL, ui.FACE_MEDIUM)
+        text_trim: .Cap
+    })
+    v.button_box("menu_toggle", "Menu", .Hug, .Fixed(24.0), st, .ToggleMenu)
+    v.describe(if open { ui.EXPANDED } else { 0u8 }, "")
+}
+
 priv fn draw_location_button(mut v: ui.View<Msg>, open: bool, theme: ui.Theme) {
-    let accent = ui.Color.srgb(220, 38, 38, 1.0)
+    let accent = theme.accent
     let bright = ui.Color.srgb(244, 244, 245, 1.0)
     let white = ui.Color.srgb(255, 255, 255, 1.0)
     let chip = ui.Color.srgb(27, 27, 32, 1.0)
@@ -836,7 +908,7 @@ priv fn draw_location_button(mut v: ui.View<Msg>, open: bool, theme: ui.Theme) {
         color: .Some(bright)
         hover_color: .Some(white)
         inherit_hover: true
-        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        font: ui.Font.sized(FONT_BODY, ui.FACE_MEDIUM)
     })
     let tile_ic = if open { white } else { ui.Color.srgb(248, 113, 113, 1.0) }
     let div_st = v.style(ui.Style {
@@ -857,18 +929,18 @@ priv fn draw_location_button(mut v: ui.View<Msg>, open: bool, theme: ui.Theme) {
 }
 
 priv fn draw_location_panel(mut v: ui.View<Msg>, s: State, w: f32, h: f32, panel_st: ui.StyleId, t: ui.Theme) {
-    let accent = ui.Color.srgb(220, 38, 38, 1.0)
+    let accent = t.accent
     let title_st = v.style(ui.Style {
         color: .Some(t.text)
-        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+        font: ui.Font.sized(FONT_TITLE, ui.FACE_SEMIBOLD)
     })
     let hint_st = v.style(ui.Style {
         color: .Some(t.subtle)
-        font: ui.Font.sized(10.5, ui.FACE_REGULAR)
+        font: ui.Font.sized(FONT_CAPTION, ui.FACE_REGULAR)
     })
     let error_st = v.style(ui.Style {
         color: .Some(ui.Color.srgb(252, 165, 165, 1.0))
-        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+        font: ui.Font.sized(FONT_CONTROL, ui.FACE_REGULAR)
     })
     v.col("location_panel", ui.Box { w: .Fixed(w), h: .Fixed(h), style: panel_st, gap: 4.0 }) { mut v =>
         v.text("location_title", "Open location", title_st)
@@ -892,9 +964,9 @@ priv fn draw_location_panel(mut v: ui.View<Msg>, s: State, w: f32, h: f32, panel
                 pressed_border: .Some(accent.with_alpha(0.65))
                 color: .Some(t.text)
             })
-            v.field("location_path", "Folder path", s.location_path, ui.FieldSpec { h: .Fixed(30.0), font: .Some(ui.Font.sized(12.0, ui.FACE_REGULAR)), style: field_st }, |move value| .LocationPath { value })
+            v.field("location_path", "Folder path", s.location_path, ui.FieldSpec { h: .Fixed(30.0), font: .Some(ui.Font.sized(FONT_BODY, ui.FACE_REGULAR)), style: field_st }, |move value| .LocationPath { value })
             let open_st = v.style(ui.Style {
-                font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+                font: ui.Font.sized(FONT_BODY, ui.FACE_MEDIUM)
                 text_trim: .Cap
                 pad: ui.Insets.xy(12.0, 0.0)
                 radius: 5.0
@@ -910,7 +982,7 @@ priv fn draw_location_panel(mut v: ui.View<Msg>, s: State, w: f32, h: f32, panel
                 pressed_color: .Some(ui.Color.srgb(255, 255, 255, 1.0))
             })
             let cancel_st = v.style(ui.Style {
-                font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+                font: ui.Font.sized(FONT_BODY, ui.FACE_MEDIUM)
                 text_trim: .Cap
                 pad: ui.Insets.xy(10.0, 0.0)
                 radius: 5.0
@@ -989,14 +1061,24 @@ priv fn draw_review_panel(mut v: ui.View<Msg>, s: State, w: f32, h: f32, panel_s
     }
 }
 
-pub fn input_reply(tiles: [Tile], move e: ui.InputEvent, current_hover: Option<u64>) -> ui.Reply<Msg> {
+priv fn input_reply(tiles: [Tile], move e: ui.InputEvent, current_hover: Option<u64>) -> ui.Reply<Msg> {
+    input_reply_in(tiles, move e, current_hover, View.identity(), tiles_area(tiles))
+}
+
+pub fn input_reply_in(
+    tiles: [Tile],
+    move e: ui.InputEvent,
+    current_hover: Option<u64>,
+    view: View,
+    area: Rect,
+) -> ui.Reply<Msg> {
     let x = e.x
     let y = e.y
     let kind = move e.kind
     let mods = e.mods
     match move kind {
         .Move => {
-            let node = hit_node(tiles, x, y)
+            let node = hit_node_in(tiles, view, x, y)
             let next: Option<u64> = if node != NO_NODE { .Some(node) } else { .None }
             if next == current_hover { .Pass } else { .Send(.Hover { node }) }
         }
@@ -1004,20 +1086,95 @@ pub fn input_reply(tiles: [Tile], move e: ui.InputEvent, current_hover: Option<u
             if current_hover is .Some(_) { .Send(.Hover { node: NO_NODE }) } else { .Pass }
         }
         .Down { button: .Left, .. } => {
-            let node = hit_node(tiles, x, y)
+            let node = hit_node_in(tiles, view, x, y)
             if node != NO_NODE && (mods.cmd || mods.ctrl) {
                 .Send(.Mark { node })
             } else {
                 .Send(.Click { node })
             }
         }
+        .Down { button: .Middle, .. } => .Send(.PanStart { x, y, view }),
+        .Wheel { dx: _, dy, precise } => {
+            let next = zoom_view(view, area, x, y, dy, precise)
+            if next == view { .Take } else { .Send(.SetView { view: next }) }
+        }
         .Up => .Take
         _ => .Pass
     }
 }
 
+priv fn input_reply_pointer(
+    tiles: [Tile],
+    move e: ui.InputEvent,
+    current_hover: Option<u64>,
+    view: View,
+    area: Rect,
+    panning: bool,
+) -> ui.Reply<Msg> {
+    if !panning { return input_reply_in(tiles, move e, current_hover, view, area) }
+    let x = e.x
+    let y = e.y
+    let kind = move e.kind
+    match move kind {
+        .Move => .Send(.PanMove { x, y, area }),
+        .Leave | .Cancel => .Send(.PanCancel),
+        .Down { button: .Middle, .. } => .Send(.PanStart { x, y, view }),
+        .Up { button: .Middle } => .Send(.PanEnd),
+        .Up => .Take,
+        _ => .Pass
+    }
+}
+
+pub fn zoom_view(view: View, area: Rect, x: f32, y: f32, dy: f32, precise: bool) -> View {
+    if dy == 0.0 || !std.f32.is_finite(dy) { return view }
+    let steps = if precise {
+        dy / 40.0
+    } else if dy > 0.0 {
+        1.0
+    } else {
+        -1.0
+    }
+    let factor = std.f32.pow(1.15, steps)
+    view.zoomed_at(x, y, factor, VIEW_MAX_SCALE).clamped(area)
+}
+
+pub fn pan_view(start_view: View, area: Rect, start_x: f32, start_y: f32, x: f32, y: f32) -> View {
+    let scale = if start_view.scale > 0.0 { start_view.scale } else { 1.0 }
+    let dx = if std.f32.is_finite(x) && std.f32.is_finite(start_x) { x - start_x } else { 0.0 }
+    let dy = if std.f32.is_finite(y) && std.f32.is_finite(start_y) { y - start_y } else { 0.0 }
+    let moved = View {
+        scale: start_view.scale
+        origin_x: start_view.origin_x - dx / scale
+        origin_y: start_view.origin_y - dy / scale
+    }
+    moved.clamped(area)
+}
+
+priv fn tiles_area(tiles: [Tile]) -> Rect {
+    let w: f32 = 0.0
+    let h: f32 = 0.0
+    for tile in tiles {
+        w = std.f32.max(w, tile.rect.right())
+        h = std.f32.max(h, tile.rect.bottom())
+    }
+    Rect { x: 0.0, y: 0.0, w, h }
+}
+
 pub fn label_fits(text_width: f32, tile_width: f32, tile_height: f32) -> bool {
     text_width <= tile_width && tile_height >= 10.0
+}
+
+pub fn label_box(tile_rect: Rect, header: Option<Rect>) -> Rect {
+    let owned = match header {
+        .Some(h) => h
+        .None => tile_rect
+    }
+    Rect {
+        x: owned.x + 4.0
+        y: owned.y + 2.0
+        w: std.f32.max(owned.w - 8.0, 0.0)
+        h: std.f32.min(16.0, std.f32.max(owned.h - 4.0, 0.0))
+    }
 }
 
 priv const MIN_TRUNCATED_CHARS: u64 = 3u64
@@ -1054,12 +1211,22 @@ priv fn guess_prefix_chars(
     if room <= 0.0 { 0u64 } else { std.num.min<u64>(room.to_u64(), name_chars) }
 }
 
-pub fn hit_node(tiles: [Tile], x: f32, y: f32) -> u64 {
+priv fn hit_node_base(tiles: [Tile], x: f32, y: f32) -> u64 {
     if hit(tiles, x, y) is .Some(tile) {
         if tile.others { NO_NODE } else { tile.node }
     } else {
         NO_NODE
     }
+}
+
+pub fn hit_node(tiles: [Tile], x: f32, y: f32) -> u64 {
+    hit_node_base(tiles, x, y)
+}
+
+pub fn hit_node_in(tiles: [Tile], view: View, x: f32, y: f32) -> u64 {
+    if view.is_identity() { return hit_node(tiles, x, y) }
+    let (bx, by) = view.unproject(x, y)
+    hit_node_base(tiles, bx, by)
 }
 
 pub fn visible_nodes(tree: Tree, root: u64) -> Vec<u64> {
@@ -1167,11 +1334,14 @@ pub fn open_location_path(mut s: State, raw: str) -> bool
     s.path = path.clone()
     s.tree = fresh
     s.view_root = s.tree.root
+    s.view = View.identity()
+    s.panning = false
     s.hover = .None
     s.selected = .None
     clear_marks(mut s.marks)
     s.review = .Closed
     s.show_help = false
+    s.menu_open = false
     s.last_removed = 0
     s.filter_query = ""
     s.filter = .None
@@ -1189,6 +1359,7 @@ pub fn open_location_path(mut s: State, raw: str) -> bool
 priv fn show_location_picker(mut s: State) needs { std.sys.Fs, std.sys.Env } {
     s.review = .Closed
     s.insights_open = false
+    s.menu_open = false
     s.location_open = true
     s.location_path = ""
     s.location_error = ""
@@ -1277,6 +1448,7 @@ priv fn apply_options(mut s: State, options: ScanOptions, notice: str) {
         s.selected = .None
     }
     s.hover = .None
+    s.view = View.identity()
     refresh_marks(mut s.marks, s.tree)
     refresh_filter(mut s)
     refresh_insights(mut s)
@@ -1342,6 +1514,7 @@ priv fn rescan_state(mut s: State) needs { std.sys.Fs, std.os.Libc, std.tasks.Ta
         s.selected = .None
     }
     s.hover = .None
+    s.view = View.identity()
     refresh_marks(mut s.marks, s.tree)
     refresh_filter(mut s)
     refresh_insights(mut s)
@@ -1380,6 +1553,7 @@ priv fn perform_removal(mut s: State, mode: RemovalMode) needs { std.sys.Fs, std
     }
     s.selected = .Some(view_root_of(s))
     s.hover = .None
+    s.view = View.identity()
     refresh_marks(mut s.marks, s.tree)
     refresh_filter(mut s)
     refresh_insights(mut s)
@@ -1480,6 +1654,11 @@ priv fn step_review(mut s: State, move msg: Msg) -> bool needs { std.sys.Fs, std
     }
 }
 
+priv fn zoom_by(mut s: State, factor: f32) {
+    let next = s.view.zoomed_at(0.0, 0.0, factor, VIEW_MAX_SCALE)
+    s.view = if next.scale <= VIEW_MIN_SCALE + 0.0001 { View.identity() } else { next }
+}
+
 pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, SpaceStatvfs, std.sys.Clock } {
     s.now_sec = std.time.wall_ns() / 1_000_000_000
     if s.scanning {
@@ -1511,6 +1690,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
                 s.location_error = ""
             }
             .Arrow { dir } => move_volume_highlight(mut s, dir)
+            .ToggleMenu | .CloseMenu => s.menu_open = false
             .Quit => cmds.quit()
             _ => {}
         }
@@ -1534,6 +1714,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
                 let n = s.tree.nodes[node]
                 if n.kind == .Dir && !n.children.is_empty() {
                     s.view_root = node
+                    s.view = View.identity()
                     s.hover = .None
                 }
             }
@@ -1549,6 +1730,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         .Jump { node } => {
             if s.review.is_closed() && node < s.tree.nodes.len() {
                 s.view_root = node
+                s.view = View.identity()
                 s.selected = .Some(node)
                 s.hover = .None
             }
@@ -1568,6 +1750,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
                 if vr != s.tree.root {
                     if node_parent(s.tree, vr) is .Some(parent) {
                         s.view_root = parent
+                        s.view = View.identity()
                         s.selected = .Some(parent)
                         s.hover = .None
                     }
@@ -1577,12 +1760,15 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         .Home => {
             if s.review.is_closed() {
                 s.view_root = s.tree.root
+                s.view = View.identity()
                 s.selected = .Some(s.tree.root)
                 s.hover = .None
             }
         }
         .Escape => {
-            if s.show_help {
+            if s.menu_open {
+                s.menu_open = false
+            } else if s.show_help {
                 s.show_help = false
             } else if !s.filter_query.is_empty() || s.filter is .Some(_) {
                 s.filter_query = ""
@@ -1592,9 +1778,12 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
                 if vr != s.tree.root {
                     if node_parent(s.tree, vr) is .Some(parent) {
                         s.view_root = parent
+                        s.view = View.identity()
                         s.selected = .Some(parent)
                         s.hover = .None
                     }
+                } else if !s.view.is_identity() {
+                    s.view = View.identity()
                 }
             }
         }
@@ -1611,6 +1800,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
                 let n = s.tree.nodes[node]
                 if n.kind == .Dir && !n.children.is_empty() && node != vr {
                     s.view_root = node
+                    s.view = View.identity()
                     s.hover = .None
                 }
             }
@@ -1670,6 +1860,68 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
         .LocationPath { value: _ } => {}
         .SubmitLocation => {}
         .PickVolume { index: _ } => {}
+        .SetView { view: next } => {
+            if s.review.is_closed() {
+                s.view = next
+                s.hover = .None
+            }
+        }
+        .ZoomIn => {
+            if s.review.is_closed() { zoom_by(mut s, 1.25) }
+        }
+        .ZoomOut => {
+            if s.review.is_closed() { zoom_by(mut s, 1.0 / 1.25) }
+        }
+        .ResetView => {
+            if s.review.is_closed() { s.view = View.identity() }
+        }
+        .PanStart { x, y, view: start } => {
+            if s.review.is_closed() {
+                s.panning = true
+                s.pan_start_x = x
+                s.pan_start_y = y
+                s.pan_start_view = start
+                s.view = start
+                s.hover = .None
+            }
+        }
+        .PanMove { x, y, area } => {
+            if s.panning {
+                s.view = pan_view(s.pan_start_view, area, s.pan_start_x, s.pan_start_y, x, y)
+            }
+        }
+        .PanEnd | .PanCancel => {
+            s.panning = false
+            s.hover = .None
+        }
+        .ToggleMenu => {
+            if s.review.is_closed() && !s.location_open {
+                s.menu_open = !s.menu_open
+            }
+        }
+        .CloseMenu => { s.menu_open = false }
+        .MenuAction { index } => {
+            s.menu_open = false
+            if index == 0u64 {
+                if s.review.is_closed() { show_location_picker(mut s) }
+            } else if index == 1u64 {
+                if s.review.is_closed() {
+                    s.scanning = true
+                    s.notice = ""
+                    cmds.after(std.time.millis(32i64), .RunScan)
+                }
+            } else if index == 2u64 {
+                if s.review.is_closed() { zoom_by(mut s, 1.25) }
+            } else if index == 3u64 {
+                if s.review.is_closed() { zoom_by(mut s, 1.0 / 1.25) }
+            } else if index == 4u64 {
+                if s.review.is_closed() { s.view = View.identity() }
+            } else if index == 5u64 {
+                s.show_help = !s.show_help
+            } else if index == 6u64 {
+                cmds.quit()
+            }
+        }
     }
 }
 
@@ -1723,7 +1975,7 @@ priv fn paint_hatch_lines(mut c: ui.canvas.Ctx, segs: Vec<(f32, f32, f32, f32)>,
 priv fn draw_legend(mut v: ui.View<Msg>, s: State, t: ui.Theme, h: f32, legend_st: ui.StyleId) {
     let label_st = v.style(ui.Style {
         color: .Some(t.muted)
-        font: ui.Font.sized(10.5, ui.FACE_REGULAR)
+        font: ui.Font.sized(FONT_CAPTION, ui.FACE_REGULAR)
     })
     v.row("legend", ui.Box { h: .Fixed(h), style: legend_st, align: .Center, gap: 10.0 }) { mut v =>
         if s.age_mode {

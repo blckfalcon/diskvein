@@ -38,6 +38,235 @@ test "draw rebuilds tiles when the window is resized" {
         },
     )
     assert w.step_with(s, mut sh, text, draw) is .Rebuild { cause: .Viewport }
+    let settled = w.step_with(s, mut sh, text, draw)
+    assert !(settled is .Rebuild { cause: _ })
+    let stack = w.rect_of(ui.key("root").child("main").child("mosaic")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert stack.w > 700.0 && stack.h > 300.0
+    }
+}
+
+test "labels clip to their tiles and shrink with the mosaic" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
+    let tile = Rect { x: 10.0, y: 20.0, w: 100.0, h: 60.0 }
+    let box = label_box(tile, .None)
+    assert box.x >= tile.x && box.y >= tile.y
+    assert box.right() <= tile.right() + 0.01 && box.bottom() <= tile.bottom() + 0.01
+    let header = Rect { x: 10.0, y: 20.0, w: 120.0, h: 20.0 }
+    let hbox = label_box(tile, .Some(header))
+    assert hbox.right() <= header.right() + 0.01 && hbox.bottom() <= header.bottom() + 0.01
+    let short = Rect { x: 0.0, y: 0.0, w: 100.0, h: 12.0 }
+    let sbox = label_box(short, .None)
+    assert !label_fits(10.0, sbox.w, sbox.h)
+
+    let area = Rect { x: 0.0, y: 0.0, w: 600.0, h: 400.0 }
+    let view = View.identity().zoomed_at(300.0, 200.0, 2.0, VIEW_MAX_SCALE).clamped(area)
+    let tiles = layout(nested_state().tree, 0, area, LayoutOptions {})
+    for tile in tiles {
+        let rect = view.project(tile.rect)
+        let projected_header: Option<Rect> = match tile.header {
+            .Some(h) => .Some(view.project(h))
+            .None => .None
+        }
+        let lbox = label_box(rect, projected_header)
+        assert lbox.x >= rect.x && lbox.y >= rect.y
+        assert lbox.right() <= rect.right() + 0.01 && lbox.bottom() <= rect.bottom() + 0.01
+    }
+
+    let tiny = ui.Scene.open<Msg>(64, 100.0, 140.0)
+    tiny.prefer(.Instant)
+    let _ = tiny.step_with(single_long_file_state(), mut ui.FakeShell {}, ui.OutlineText {}, draw)
+    assert painted_texts(tiny).is_empty()
+    }
+}
+
+test "wheel zoom transforms hit-testing without changing the base layout" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
+    let s = nested_state()
+    let w = ui.Scene.open<Msg>(128, 800.0, 600.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(s, mut sh, text, draw)
+    let stack = w.rect_of(ui.key("root").child("main").child("mosaic")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let area = Rect { x: 0.0, y: 0.0, w: stack.w, h: stack.h }
+    let tiles = layout(s.tree, view_root_of(s), area, LayoutOptions {})
+    let anchor_x = 0.0
+    let anchor_y = 0.0
+    let tile4 = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    for tile in tiles {
+        if tile.node == 2 {
+            anchor_x = tile.rect.x + tile.rect.w * 0.5
+            anchor_y = tile.rect.y + tile.rect.h * 0.5
+        }
+        if tile.node == 4 { tile4 = tile.rect }
+    }
+    assert tile4.w > 0.0
+
+    w.input_with(mut s, .Wheel { x: stack.x + anchor_x, y: stack.y + anchor_y, dy: 30.0 }, draw, scene_on)
+    assert s.view.scale > 1.0
+    assert s.view_root == 0u64
+    let after = layout(s.tree, view_root_of(s), area, LayoutOptions {})
+    assert after.len() == tiles.len()
+    for i in 0..after.len() {
+        assert after[i].node == tiles[i].node
+        assert after[i].rect.x == tiles[i].rect.x && after[i].rect.y == tiles[i].rect.y
+        assert after[i].rect.w == tiles[i].rect.w && after[i].rect.h == tiles[i].rect.h
+    }
+
+    w.input_with(mut s, .Move { x: stack.x + anchor_x, y: stack.y + anchor_y }, draw, scene_on)
+    assert s.hover is .Some(2)
+
+    let projected = s.view.project(tile4)
+    let cx = stack.x + projected.x + projected.w * 0.5
+    let cy = stack.y + projected.y + projected.h * 0.5
+    click_at(mut s, mut w, cx, cy, mut sh, text)
+    assert s.selected is .Some(4)
+    assert s.view_root == 0u64
+    assert hit_node_in(tiles.view_of(), s.view, projected.x + projected.w * 0.5, projected.y + projected.h * 0.5) == 4u64
+
+    w.input_with(mut s, .Key { key: .Char { ch: 48u32 } }, draw, scene_on)
+    assert s.view.is_identity()
+    }
+}
+
+test "wheel-drag pans from press origin and zoom keys scale and reset the view" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
+    let s = nested_state()
+    let w = ui.Scene.open<Msg>(128, 800.0, 600.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(s, mut sh, text, draw)
+    let stack = w.rect_of(ui.key("root").child("main").child("mosaic")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let area = Rect { x: 0.0, y: 0.0, w: stack.w, h: stack.h }
+    let tiles = layout(s.tree, view_root_of(s), area, LayoutOptions {})
+    let zoomed = View.identity().zoomed_at(area.w * 0.5, area.h * 0.5, 2.0, VIEW_MAX_SCALE).clamped(area)
+    let panned = pan_view(zoomed, area, 100.0, 80.0, 160.0, 140.0)
+    assert panned.scale == zoomed.scale
+    assert std.f32.abs(panned.origin_x - (zoomed.origin_x - 30.0)) < 0.01
+    assert std.f32.abs(panned.origin_y - (zoomed.origin_y - 30.0)) < 0.01
+    let extreme = pan_view(zoomed, area, 500.0, 500.0, 0.0, 0.0)
+    assert std.f32.abs(extreme.origin_x - (area.w - area.w / extreme.scale)) < 0.01
+    assert std.f32.abs(extreme.origin_y - (area.h - area.h / extreme.scale)) < 0.01
+
+    let down = ui.InputEvent {
+        kind: .Down { button: .Middle, clicks: 1u32 }
+        x: 120.0
+        y: 90.0
+        rect: ui.Rect.zero()
+        mods: ui.Mods {}
+        time_ns: 0u64
+    }
+    let start_reply = input_reply_pointer(tiles.view_of(), down, .None, zoomed, area, false)
+    let start_ok = match start_reply {
+        .Send(.PanStart { x, y, view }) => x == 120.0 && y == 90.0 && view == zoomed
+        _ => false
+    }
+    assert start_ok
+    let moved = ui.InputEvent {
+        kind: .Move
+        x: 180.0
+        y: 150.0
+        rect: ui.Rect.zero()
+        mods: ui.Mods {}
+        time_ns: 0u64
+    }
+    let move_reply = input_reply_pointer(tiles.view_of(), moved, .None, zoomed, area, true)
+    let move_ok = match move_reply {
+        .Send(.PanMove { x, y, area: panel }) => x == 180.0 && y == 150.0 && panel == area
+        _ => false
+    }
+    assert move_ok
+    let up = ui.InputEvent {
+        kind: .Up { button: .Middle }
+        x: 180.0
+        y: 150.0
+        rect: ui.Rect.zero()
+        mods: ui.Mods {}
+        time_ns: 0u64
+    }
+    assert input_reply_pointer(tiles.view_of(), up, .None, zoomed, area, true) is .Send(.PanEnd)
+    let cancel = ui.InputEvent {
+        kind: .Cancel
+        x: 0.0
+        y: 0.0
+        rect: ui.Rect.zero()
+        mods: ui.Mods {}
+        time_ns: 0u64
+    }
+    assert input_reply_pointer(tiles.view_of(), cancel, .None, zoomed, area, true) is .Send(.PanCancel)
+
+    let wheel = ui.InputEvent {
+        kind: .Wheel { dx: 0.0, dy: 30.0, precise: false }
+        x: 10.0
+        y: 10.0
+        rect: ui.Rect.zero()
+        mods: ui.Mods { shift: true }
+        time_ns: 0u64
+    }
+    let reply = input_reply_in(tiles.view_of(), wheel, .None, zoomed, area)
+    let wheel_ok = match reply {
+        .Send(.SetView { view }) => view.scale > zoomed.scale
+        _ => false
+    }
+    assert wheel_ok
+
+    ui.dispatch_with(mut w, mut s, .PanStart { x: 100.0, y: 80.0, view: zoomed }, draw, scene_on)
+    assert s.panning
+    ui.dispatch_with(mut w, mut s, .PanMove { x: 160.0, y: 140.0, area }, draw, scene_on)
+    assert std.f32.abs(s.view.origin_x - (zoomed.origin_x - 30.0)) < 0.01
+    assert std.f32.abs(s.view.origin_y - (zoomed.origin_y - 30.0)) < 0.01
+    ui.dispatch_with(mut w, mut s, .PanEnd, draw, scene_on)
+    assert !s.panning
+
+    for i in 0..12u64 {
+        w.input_with(mut s, .Key { key: .Char { ch: 61u32 } }, draw, scene_on)
+    }
+    assert s.view.scale <= VIEW_MAX_SCALE + 0.001
+    assert s.view.scale > 1.0
+    w.input_with(mut s, .Key { key: .Char { ch: 45u32 } }, draw, scene_on)
+    assert s.view.scale < VIEW_MAX_SCALE
+    w.input_with(mut s, .Key { key: .Char { ch: 48u32 } }, draw, scene_on)
+    assert s.view.is_identity()
+    }
+}
+
+test "app menu lists actions, resets zoom, and closes with escape" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
+    let s = nested_state()
+    let w = ui.Scene.open<Msg>(128, 800.0, 600.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(s, mut sh, text, draw)
+    let btn = w.rect_of(ui.key("root").child("menu_bar").child("menu_toggle")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert btn.w > 0.0 && btn.h > 0.0
+    assert btn.x < 30.0 && btn.y < 20.0
+    let title_rect = w.rect_of(ui.key("root").child("bar").child("title")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert title_rect.y >= btn.y + btn.h - 0.01
+    click_at(mut s, mut w, btn.x + btn.w * 0.5, btn.y + btn.h * 0.5, mut sh, text)
+    assert s.menu_open
+    let _ = w.step_with(s, mut sh, text, draw)
+    for i in 0..APP_MENU_LABELS.len() {
+        let id = ui.key("root").child("menu_bar").child("app_menu").child("menu_${i}")
+        assert w.a11y.speak(id).contains(APP_MENU_LABELS[i])
+    }
+    let m0 = w.rect_of(ui.key("root").child("menu_bar").child("app_menu").child("menu_0")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let m1 = w.rect_of(ui.key("root").child("menu_bar").child("app_menu").child("menu_1")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert m1.x > m0.x && std.f32.abs(m1.y - m0.y) < 0.01
+    assert m0.x >= btn.x + btn.w - 0.01
+    assert std.f32.abs(m0.y - btn.y) < 1.0
+    ui.dispatch_with(mut w, mut s, .ZoomIn, draw, scene_on)
+    assert !s.view.is_identity()
+    ui.dispatch_with(mut w, mut s, .ToggleMenu, draw, scene_on)
+    let _ = w.step_with(s, mut sh, text, draw)
+    ui.dispatch_with(mut w, mut s, .MenuAction { index: 4u64 }, draw, scene_on)
+    assert s.view.is_identity()
+    assert !s.menu_open
+    ui.dispatch_with(mut w, mut s, .ToggleMenu, draw, scene_on)
+    assert s.menu_open
+    w.input_with(mut s, .Key { key: .Escape }, draw, scene_on)
+    assert !s.menu_open
     }
 }
 

@@ -32,6 +32,63 @@ pub fn Rect.inset(r: Rect, padding: f32) -> Rect {
     }
 }
 
+pub const VIEW_MIN_SCALE: f32 = 1.0
+pub const VIEW_MAX_SCALE: f32 = 5.0
+
+@derive(Copy, Eq, Show)
+pub struct View {
+    pub scale: f32 = 1.0
+    pub origin_x: f32 = 0.0
+    pub origin_y: f32 = 0.0
+}
+
+pub fn View.identity() -> View {
+    View { scale: 1.0, origin_x: 0.0, origin_y: 0.0 }
+}
+
+pub fn View.is_identity(v: View) -> bool {
+    v.scale == 1.0 && v.origin_x == 0.0 && v.origin_y == 0.0
+}
+
+pub fn View.project(v: View, rect: Rect) -> Rect {
+    Rect {
+        x: (rect.x - v.origin_x) * v.scale
+        y: (rect.y - v.origin_y) * v.scale
+        w: rect.w * v.scale
+        h: rect.h * v.scale
+    }
+}
+
+pub fn View.unproject(v: View, x: f32, y: f32) -> (f32, f32) {
+    let scale = if v.scale > 0.0 { v.scale } else { 1.0 }
+    (x / scale + v.origin_x, y / scale + v.origin_y)
+}
+
+pub fn View.zoomed_at(v: View, x: f32, y: f32, factor: f32, ceiling: f32) -> View {
+    let top = std.f32.max(ceiling, VIEW_MIN_SCALE)
+    let step = if std.f32.is_finite(factor) && factor > 0.0 { factor } else { 1.0 }
+    let scale = std.f32.clamp(v.scale * step, VIEW_MIN_SCALE, top)
+    let (base_x, base_y) = v.unproject(x, y)
+    View {
+        scale
+        origin_x: base_x - x / scale
+        origin_y: base_y - y / scale
+    }
+}
+
+pub fn View.clamped(v: View, area: Rect) -> View {
+    let scale = std.f32.clamp(v.scale, VIEW_MIN_SCALE, VIEW_MAX_SCALE)
+    let width = std.f32.max(area.w, 0.0)
+    let height = std.f32.max(area.h, 0.0)
+    let max_x = std.f32.max(width - width / scale, 0.0)
+    let max_y = std.f32.max(height - height / scale, 0.0)
+    View {
+        scale
+        origin_x: std.f32.clamp(v.origin_x, 0.0, max_x)
+        origin_y: std.f32.clamp(v.origin_y, 0.0, max_y)
+    }
+}
+
 @derive(Copy, Eq, Show)
 pub struct LayoutOptions {
     pub max_depth: u32 = 4
