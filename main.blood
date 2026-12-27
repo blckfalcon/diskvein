@@ -20,10 +20,13 @@ pub fn main() -> u8 {
                 have_path = true
             }
         }
-        let path = if have_path {
+        let raw_path = if have_path {
             path_arg
         } else {
             default_location()
+        }
+        let path = try { std.path.resolve(raw_path)? } catch {
+            std.sys.IoError { .. } => raw_path.clone()
         }
         let options = ScanOptions.defaults()
         options.apparent = apparent

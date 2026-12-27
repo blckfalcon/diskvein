@@ -9,6 +9,7 @@ pub enum Msg {
     Jump { node: u64 }
     Arrow { dir: Dir }
     Up
+    Parent
     Home
     Escape
     MarkSelected
@@ -33,6 +34,7 @@ pub enum Msg {
     LocationPath { value: str }
     SubmitLocation
     PickVolume { index: u64 }
+    OpenPath { path: str }
     ToggleAge
     FilterQuery { value: str }
     ClearFilter
@@ -117,6 +119,62 @@ pub fn default_location() -> str needs { std.sys.Env } {
 
 pub fn view_root_of(s: State) -> u64 {
     if s.view_root < s.tree.nodes.len() { s.view_root } else { s.tree.root }
+}
+
+pub struct Crumb {
+    pub label: str
+    pub path: str
+    pub node: Option<u64>
+}
+
+pub fn path_crumbs(path: str) -> Vec<Crumb> {
+    let out: Vec<Crumb> = []
+    let norm = std.path.normalize(path)
+    if norm.is_empty() || norm == "." { return out }
+    let cur = ""
+    if norm.starts_with("/") {
+        out.push(Crumb { label: "/", path: "/", node: .None })
+        cur = "/"
+    }
+    for part in norm.split("/") {
+        if part.is_empty() { continue }
+        cur = if cur.is_empty() { part.clone() } else if cur == "/" { "/${part}" } else { "${cur}/${part}" }
+        out.push(Crumb { label: part.clone(), path: cur.clone(), node: .None })
+    }
+    out
+}
+
+pub fn breadcrumb_trail(s: State) -> Vec<Crumb> {
+    let out = path_crumbs(s.tree.path)
+    for i in 0..out.len() {
+        out[i].node = resolve_path(s.tree, out[i].path)
+    }
+    if out.is_empty() {
+        let root = s.tree.root
+        let label = if root < s.tree.nodes.len() { s.tree.nodes[root].name.clone() } else { s.path.clone() }
+        out.push(Crumb { label, path: s.tree.path.clone(), node: .Some(root) })
+    }
+    let chain = node_ancestors(s.tree, view_root_of(s))
+    if chain.len() > 1u64 {
+        for i in 1..chain.len() {
+            let id = chain[i]
+            let label = s.tree.nodes[id].name.clone()
+            let path = node_path(s.tree, id) ?? ""
+            out.push(Crumb { label, path, node: .Some(id) })
+        }
+    }
+    out
+}
+
+pub fn path_parent(path: str) -> Option<str> {
+    let norm = std.path.normalize(path)
+    if norm.is_empty() || norm == "/" || norm == "." { return .None }
+    if std.path.parent_view(norm) is .Some(parent) {
+        let owned = parent.to_owned()
+        if owned.is_empty() || owned == norm { return .None }
+        return .Some(owned)
+    }
+    .None
 }
 
 pub fn space_summary(space: SpaceInfo, marks: [Mark]) -> str {
@@ -288,16 +346,21 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         }
         v.row("crumbs", ui.Box { h: .Fixed(crumb_h), style: crumb_st, align: .Center, gap: 4.0 }) { mut v =>
             draw_location_button(mut v, s.location_open, t)
-            v.text("location_sep", "›", muted_st)
-            let chain = node_ancestors(s.tree, vr)
-            for i in 0..chain.len() {
+            draw_up_button(mut v, t)
+            let crumbs = breadcrumb_trail(s)
+            for i in 0..crumbs.len() {
                 if i > 0u64 {
                     v.text("crumb_sep_${i}", "›", muted_st)
                 }
-                let id = chain[i]
-                let label = s.tree.nodes[id].name.clone()
-                let key = "crumb_${i}"
-                v.button(key, label, .Jump { node: id })
+                let label = crumbs[i].label.clone()
+                let path = crumbs[i].path.clone()
+                let node = crumbs[i].node
+                let msg: Msg = if node is .Some(id) {
+                    .Jump { node: id }
+                } else {
+                    .OpenPath { path: path }
+                }
+                v.button("crumb_${i}", label, msg)
             }
         }
         if s.show_help {
@@ -825,6 +888,13 @@ priv fn paint_folder_icon(mut c: ui.canvas.Ctx, ink: ui.Color) {
     c.line(ui.canvas.Pt.new(2.0, 10.2), ui.canvas.Pt.new(2.0, 3.2), st)
 }
 
+priv fn paint_up_arrow_icon(mut c: ui.canvas.Ctx, ink: ui.Color) {
+    let st = ui.canvas.StrokeStyle { width: 1.5, ink, caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(5.5, 9.0), ui.canvas.Pt.new(5.5, 2.5), st)
+    c.line(ui.canvas.Pt.new(2.5, 5.5), ui.canvas.Pt.new(5.5, 2.5), st)
+    c.line(ui.canvas.Pt.new(5.5, 2.5), ui.canvas.Pt.new(8.5, 5.5), st)
+}
+
 priv fn paint_caret_icon(mut c: ui.canvas.Ctx, ink: ui.Color, up: bool) {
     let st = ui.canvas.StrokeStyle { width: 1.5, ink, caps: ui.CAP_ROUND }
     if up {
@@ -871,6 +941,29 @@ priv fn draw_menu_button(mut v: ui.View<Msg>, open: bool, theme: ui.Theme) {
     })
     v.button_box("menu_toggle", "Menu", .Hug, .Fixed(24.0), st, .ToggleMenu)
     v.describe(if open { ui.EXPANDED } else { 0u8 }, "")
+}
+
+priv fn draw_up_button(mut v: ui.View<Msg>, theme: ui.Theme) {
+    let accent = theme.accent
+    let chip = ui.Color.srgb(27, 27, 32, 1.0)
+    let chip_hi = ui.Color.srgb(35, 35, 41, 1.0)
+    let st = v.style(ui.Style {
+        bg: .Some(chip)
+        hover_bg: .Some(chip_hi)
+        pressed_bg: .Some(ui.Color.srgb(43, 43, 50, 1.0))
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(44, 44, 50, 1.0))
+        hover_border: .Some(ui.Color.srgb(63, 63, 70, 1.0))
+        pressed_border: .Some(accent.with_alpha(0.8))
+        radius: 5.0
+    })
+    let ink = ui.Color.srgb(228, 228, 231, 1.0)
+    v.row("up_button", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), style: st, align: .Center, justify: .Center }) { mut v =>
+        v.canvas_static("icon", ui.Size { w: 11.0, h: 11.0 }, |mut c| { paint_up_arrow_icon(mut c, ink) })
+        v.decorative()
+    }
+    v.on_click(.Parent)
+    v.describe(0u8, "Up to parent folder")
 }
 
 priv fn draw_location_button(mut v: ui.View<Msg>, open: bool, theme: ui.Theme) {
@@ -1367,6 +1460,24 @@ priv fn show_location_picker(mut s: State) needs { std.sys.Fs, std.sys.Env } {
     s.volume_highlight = 0
 }
 
+priv fn go_parent(mut s: State)
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, SpaceStatvfs } {
+    let vr = view_root_of(s)
+    if vr != s.tree.root {
+        if node_parent(s.tree, vr) is .Some(parent) {
+            s.view_root = parent
+            s.view = View.identity()
+            s.selected = .Some(parent)
+            s.hover = .None
+        }
+        return
+    }
+    let current = node_path(s.tree, vr) ?? s.path.clone()
+    if path_parent(current) is .Some(parent) {
+        let _ = open_location_path(mut s, parent)
+    }
+}
+
 priv fn submit_location(mut s: State)
     needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, SpaceStatvfs } {
     let typed = std.text.trim(s.location_path)
@@ -1755,6 +1866,14 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.F
                         s.hover = .None
                     }
                 }
+            }
+        }
+        .Parent => {
+            if s.review.is_closed() { go_parent(mut s) }
+        }
+        .OpenPath { path } => {
+            if s.review.is_closed() {
+                let _ = open_location_path(mut s, path)
             }
         }
         .Home => {

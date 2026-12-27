@@ -526,16 +526,16 @@ test "breadcrumbs follow view_root, jump works, arrows select" {
     let _ = w.step_with(s, mut sh, text, draw)
     assert s.view_root == 1u64
     assert node_ancestors(s.tree, s.view_root).len() == 2u64
-    let crumb_1 = ui.key("root").child("crumbs").child("crumb_1")
-    assert w.a11y.speak(crumb_1).contains("sub")
     let crumb_0 = ui.key("root").child("crumbs").child("crumb_0")
-    assert w.a11y.speak(crumb_0).contains("/sample")
-    let crumb_sep = ui.key("root").child("crumbs").child("crumb_sep_1")
+    assert w.a11y.speak(crumb_0).contains("/")
+    let crumb_1 = ui.key("root").child("crumbs").child("crumb_1")
+    assert w.a11y.speak(crumb_1).contains("sample")
+    let crumb_2 = ui.key("root").child("crumbs").child("crumb_2")
+    assert w.a11y.speak(crumb_2).contains("sub")
+    let crumb_sep = ui.key("root").child("crumbs").child("crumb_sep_2")
     let sr = w.rect_of(crumb_sep) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
     assert sr.w > 0.0 && sr.h > 0.0
-    assert !w.a11y.speak(crumb_0).contains("/ /")
-    assert !w.a11y.speak(crumb_1).contains("sub /")
-    let r = w.rect_of(crumb_0) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let r = w.rect_of(crumb_1) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
     if r.w > 0.0 && r.h > 0.0 {
         let x = r.x + r.w * 0.5
         let y = r.y + r.h * 0.5
@@ -557,6 +557,72 @@ test "breadcrumbs follow view_root, jump works, arrows select" {
     w.input_with(mut s, .Key { key: .Right }, draw, scene_on)
     assert s.selected is .Some(2)
     let _ = w.step_with(s, mut sh, text, draw)
+    }
+}
+
+test "path crumbs split an absolute path from the filesystem root" {
+    let trail = path_crumbs("/home/test_user/downloads/")
+    assert trail.len() == 4u64
+    assert trail[0u64].label == "/" && trail[0u64].path == "/"
+    assert trail[1u64].label == "home" && trail[1u64].path == "/home"
+    assert trail[2u64].label == "test_user" && trail[2u64].path == "/home/test_user"
+    assert trail[3u64].label == "downloads" && trail[3u64].path == "/home/test_user/downloads"
+    if path_parent("/home/test_user/downloads") is .Some(parent) {
+        assert parent == "/home/test_user"
+    } else {
+        assert false
+    }
+    assert path_parent("/") is .None
+}
+
+test "up button opens the parent path and path crumbs above root are clickable" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, SpaceStatvfs } {
+        let t = std.test.TempDir.with_prefix("dv-crumbs")?
+        defer std.test.TempDir.close_quiet(move t)
+        let child = t.join("child")?
+        std.sys.Fs.make_dir_all(child)?
+        std.sys.write_text(std.path.join(child, "keep.txt"), "data")?
+        let child_path = std.path.resolve(child) ?? child.clone()
+        let parent_path = std.path.resolve(t.path()) ?? t.path().clone()
+        let tree = scan(child_path, ScanOptions { apparent: true, one_filesystem: true, dedup_hardlinks: true })
+        let s = State { path: child_path.clone(), tree, view_root: 0 }
+        let w = ui.Scene.open<Msg>(128, 800.0, 600.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(s, mut sh, text, draw)
+
+        let trail = breadcrumb_trail(s)
+        let last = trail.len() - 1u64
+        assert trail[0u64].label == "/"
+        assert trail[last].label == "child" && trail[last].path == child_path
+        assert trail[last].node is .Some(0)
+        assert trail[last - 1u64].path == parent_path && trail[last - 1u64].node is .None
+        let crumb_0 = ui.key("root").child("crumbs").child("crumb_0")
+        assert w.a11y.speak(crumb_0).contains("/")
+        let last_crumb = ui.key("root").child("crumbs").child("crumb_${last}")
+        assert w.a11y.speak(last_crumb).contains("child")
+        let up = ui.key("root").child("crumbs").child("up_button")
+        assert w.a11y.speak(up).contains("Up")
+
+        let btn = w.rect_of(up) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        assert btn.w > 0.0 && btn.h > 0.0
+        click_at(mut s, mut w, btn.x + btn.w * 0.5, btn.y + btn.h * 0.5, mut sh, text)
+        assert s.path == parent_path
+        assert s.tree.path == parent_path
+        assert s.view_root == s.tree.root
+        assert resolve_path(s.tree, child_path) is .Some(_)
+
+        ui.dispatch_with(mut w, mut s, .OpenPath { path: child_path.clone() }, draw, scene_on)
+        assert s.path == child_path
+        let _ = w.step_with(s, mut sh, text, draw)
+        let trail = breadcrumb_trail(s)
+        let parent_crumb = ui.key("root").child("crumbs").child("crumb_${trail.len() - 2u64}")
+        let r = w.rect_of(parent_crumb) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        assert r.w > 0.0 && r.h > 0.0
+        click_at(mut s, mut w, r.x + r.w * 0.5, r.y + r.h * 0.5, mut sh, text)
+        assert s.path == parent_path
+        assert s.view_root == s.tree.root
     }
 }
 
@@ -798,6 +864,13 @@ test "location picker draws Home first and accepts a folder path" {
         assert s.free_after is .None
         assert s.space is .Some(_)
         assert s.notice.contains("opened")
+        let _ = w.step_with(s, mut sh, text, draw)
+        let trail = breadcrumb_trail(s)
+        assert trail.len() > 1u64
+        assert trail[0u64].label == "/"
+        assert trail[trail.len() - 1u64].label == "b"
+        let crumb_0 = ui.key("root").child("crumbs").child("crumb_0")
+        assert w.a11y.speak(crumb_0).contains("/")
     }
 }
 
