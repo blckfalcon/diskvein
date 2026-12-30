@@ -169,7 +169,7 @@ pub fn trash_into(path: str, trash_dir: str) -> bool needs { std.sys.Fs } {
         true
     } catch { std.sys.IoError { .. } => false }
     if !made { return false }
-    let name = base
+    let name = base.clone()
     let n: u64 = 1u64
     while (std.sys.Fs.exists(std.path.join(files_dir, name)) ?? false) && n < 1000u64 {
         name = "${base}.${n}"

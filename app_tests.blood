@@ -1294,7 +1294,7 @@ test "search bar filters live, keeps ancestor context and clears with escape" {
         let _ = w.edit_field_with(mut s, field, ui.FieldChange {
             operation: .Type
             text: "deep"
-            selection: ui.FieldSelection { anchor: 0u64, caret: 0u64 }
+            selection: ui.doc.Selection { anchor: 0u64, caret: 0u64 }
         }, draw, scene_on)
         let query = match s.filter {
             .Off { query } => query.clone()
