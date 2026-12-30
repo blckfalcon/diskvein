@@ -220,6 +220,69 @@ test "dominant child picks the largest recognizable child and follows the larges
     assert tree.nodes[deep].category is .Code
 }
 
+test "media file extensions classify files inside any folder" {
+    assert category_of_file("clip.MP4") is .Some(.Media)
+    assert category_of_file("song.flac") is .Some(.Media)
+    assert category_of_file("shot.png") is .Some(.Media)
+    assert category_of_file("game.nsp") is .Some(.Media)
+    assert category_of_file("notes.txt") is .None
+    assert category_of_file("noext") is .None
+
+    let nodes: Vec<Node> = []
+    let root = add_dir(mut nodes, "sample")
+    let code = add_dir(mut nodes, "Code")
+    attach(mut nodes, root, code)
+    let clip = add_file(mut nodes, "clip.mp4", 100)
+    attach(mut nodes, code, clip)
+    let source = add_file(mut nodes, "main", 100)
+    attach(mut nodes, code, source)
+    let tree = Tree { nodes, root, path: "/sample", total_bytes: 0, total_files: 0, unreadable: 0, root_ok: true }
+    classify_tree(mut tree)
+    assert tree.nodes[clip].category is .Media
+    assert tree.nodes[source].category is .Code
+}
+
+test "media folders keep their category under any scan root" {
+    let nodes: Vec<Node> = []
+    let home = add_dir(mut nodes, "home")
+    let code = add_dir(mut nodes, "Code")
+    nodes[code].bytes = 300
+    attach(mut nodes, home, code)
+    let sctools = add_dir(mut nodes, "sctools")
+    nodes[sctools].bytes = 300
+    attach(mut nodes, code, sctools)
+    let modules = add_dir(mut nodes, "node_modules")
+    nodes[modules].bytes = 10
+    attach(mut nodes, sctools, modules)
+    let recordings = add_dir(mut nodes, "recordings")
+    nodes[recordings].bytes = 290
+    attach(mut nodes, sctools, recordings)
+    let alice = add_dir(mut nodes, "alice")
+    nodes[alice].bytes = 290
+    attach(mut nodes, recordings, alice)
+    let clip = add_file(mut nodes, "alice.mp4", 290)
+    attach(mut nodes, alice, clip)
+    let home_tree = Tree { nodes, root: home, path: "/home", total_bytes: 0, total_files: 0, unreadable: 0, root_ok: true }
+    classify_tree(mut home_tree)
+    assert home_tree.nodes[code].category is .Code
+    assert home_tree.nodes[sctools].category is .Media
+    assert home_tree.nodes[recordings].category is .Media
+    assert home_tree.nodes[alice].category is .Media
+    assert home_tree.nodes[clip].category is .Media
+
+    let nodes2: Vec<Node> = []
+    let root2 = add_dir(mut nodes2, "recordings")
+    let alice2 = add_dir(mut nodes2, "alice")
+    nodes2[alice2].bytes = 290
+    attach(mut nodes2, root2, alice2)
+    let clip2 = add_file(mut nodes2, "alice.mp4", 290)
+    attach(mut nodes2, alice2, clip2)
+    let rec_tree = Tree { nodes: nodes2, root: root2, path: "/home/Code/sctools/recordings", total_bytes: 0, total_files: 0, unreadable: 0, root_ok: true }
+    classify_tree(mut rec_tree)
+    assert rec_tree.nodes[alice2].category is .Media
+    assert rec_tree.nodes[clip2].category is .Media
+}
+
 test "caches are reclaimable all the way down" {
     let tree = home_tree()
     classify_tree(mut tree)

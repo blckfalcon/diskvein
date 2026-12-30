@@ -67,6 +67,26 @@ pub fn Reclaim.label(r: Reclaim) -> str {
     }
 }
 
+priv const MEDIA_FILE_EXTENSIONS: [str; 64] = [
+    ".mp4", ".m4v", ".mkv", ".mov", ".avi", ".webm", ".wmv", ".flv",
+    ".mpg", ".mpeg", ".ogv", ".3gp", ".m2ts", ".vob",
+    ".mp3", ".m4a", ".aac", ".flac", ".wav", ".ogg", ".opus", ".wma",
+    ".aiff", ".alac",
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff",
+    ".heic", ".heif", ".avif", ".ico", ".svg",
+    ".nsp", ".xci", ".nca", ".nro", ".nsz", ".xcz", ".pkg", ".gba", ".gb",
+    ".gbc", ".nes", ".sfc", ".smc", ".n64", ".z64", ".nds", ".cia", ".3ds",
+    ".iso", ".cso", ".chd", ".cue", ".gdi", ".pbp", ".rvz", ".wbfs", ".wad",
+]
+
+pub fn category_of_file(name: str) -> Option<Category> {
+    let lower = std.text.lower(name)
+    for ext in MEDIA_FILE_EXTENSIONS {
+        if lower.ends_with(ext) { return .Some(.Media) }
+    }
+    .None
+}
+
 pub fn category_of_name(name: str) -> Option<Category> {
     let lower = std.text.lower(name)
     if lower.starts_with("onedrive - ") || lower.starts_with("dropbox (") {
@@ -170,6 +190,7 @@ pub fn reclaim_of(name: str, parent: Category, siblings: [str]) -> Option<Reclai
 pub fn classify_tree(mut tree: Tree) {
     if tree.nodes.is_empty() || tree.root >= tree.nodes.len() { return }
     let include_hidden = tree.include_hidden
+    assign_intrinsic_categories(mut tree, include_hidden)
     let root = tree.root
     let root_siblings = visible_child_names(tree, root, include_hidden)
     let count = tree.nodes[root].children.len()
@@ -178,17 +199,58 @@ pub fn classify_tree(mut tree: Tree) {
         let child = tree.nodes[root].children[i]
         i += 1u64
         if tree.nodes[child].kind != .Dir {
-            tree.nodes[child].category = .Other
             tree.nodes[child].reclaim = .None
             continue
         }
         if !include_hidden && tree.nodes[child].hidden { continue }
         let name = tree.nodes[child].name.clone()
-        let category = top_category(tree, child, include_hidden)
+        let category = tree.nodes[child].category
         let reclaim = reclaim_of(name, .Other, root_siblings)
         tree.nodes[child].category = category
         tree.nodes[child].reclaim = reclaim
         classify_children(mut tree, child, include_hidden)
+    }
+}
+
+priv fn assign_intrinsic_categories(mut tree: Tree, include_hidden: bool) {
+    let i = tree.nodes.len()
+    while i > 0u64 {
+        i -= 1u64
+        if i == tree.root { continue }
+        let kind = tree.nodes[i].kind
+        if kind == .File {
+            let name = tree.nodes[i].name.clone()
+            tree.nodes[i].category = category_of_file(name) ?? .Other
+            continue
+        }
+        if kind != .Dir {
+            tree.nodes[i].category = .Other
+            continue
+        }
+        let name = tree.nodes[i].name.clone()
+        if category_of_name(name) is .Some(c) {
+            tree.nodes[i].category = c
+            continue
+        }
+        if is_git_store(tree, i) {
+            tree.nodes[i].category = .Git
+            continue
+        }
+        let best: u64 = NO_NODE
+        let best_cat: Category = .Other
+        for child in tree.nodes[i].children {
+            if !include_hidden && tree.nodes[child].hidden { continue }
+            let c = tree.nodes[child].category
+            if c is .Other { continue }
+            if best == NO_NODE
+                || tree.nodes[child].bytes > tree.nodes[best].bytes
+                || (tree.nodes[child].bytes == tree.nodes[best].bytes
+                    && tree.nodes[child].name.cmp(tree.nodes[best].name) is .Less) {
+                best = child
+                best_cat = c
+            }
+        }
+        tree.nodes[i].category = best_cat
     }
 }
 
@@ -202,19 +264,16 @@ priv fn classify_children(mut tree: Tree, dir_id: u64, include_hidden: bool) {
         let child = tree.nodes[dir_id].children[i]
         i += 1u64
         if tree.nodes[child].kind != .Dir {
-            tree.nodes[child].category = parent_cat
+            if tree.nodes[child].category is .Other {
+                tree.nodes[child].category = parent_cat
+            }
             tree.nodes[child].reclaim = parent_rec
             continue
         }
         if !include_hidden && tree.nodes[child].hidden { continue }
         let name = tree.nodes[child].name.clone()
-        let child_cat: Category = if category_of_name(name) is .Some(c) {
-            c
-        } else if is_git_store(tree, child) {
-            .Git
-        } else {
-            parent_cat
-        }
+        let own = tree.nodes[child].category
+        let child_cat: Category = if own is .Other { parent_cat } else { own }
         let child_rec: Option<Reclaim> = if parent_rec.is_some() {
             parent_rec
         } else {
@@ -224,13 +283,6 @@ priv fn classify_children(mut tree: Tree, dir_id: u64, include_hidden: bool) {
         tree.nodes[child].reclaim = child_rec
         classify_children(mut tree, child, include_hidden)
     }
-}
-
-priv fn top_category(tree: Tree, id: u64, include_hidden: bool) -> Category {
-    let name = tree.nodes[id].name
-    if category_of_name(name) is .Some(c) { return c }
-    if is_git_store(tree, id) { return .Git }
-    dominant_child_category(tree, id, include_hidden) ?? .Other
 }
 
 priv fn visible_child_names(tree: Tree, parent: u64, include_hidden: bool) -> Vec<str> {
@@ -268,31 +320,4 @@ priv fn is_git_store_in(tree: Tree, dir_id: u64, include_hidden: bool) -> bool {
     }
     if !(has_objects && has_refs) { return false }
     has_child_named(tree, dir_id, "HEAD", include_hidden)
-}
-
-priv fn dominant_child_category(tree: Tree, dir_id: u64, include_hidden: bool) -> Option<Category> {
-    let cur = dir_id
-    for _ in 0..3 {
-        let dirs: Vec<u64> = []
-        for child in tree.nodes[cur].children {
-            if tree.nodes[child].kind != .Dir { continue }
-            if !include_hidden && tree.nodes[child].hidden { continue }
-            dirs.push(child)
-        }
-        if dirs.is_empty() { return .None }
-        dirs.sort_by { a, b =>
-            if tree.nodes[a].bytes != tree.nodes[b].bytes {
-                tree.nodes[b].bytes.cmp(tree.nodes[a].bytes)
-            } else {
-                tree.nodes[a].name.cmp(tree.nodes[b].name)
-            }
-        }
-        for d in dirs {
-            let name = tree.nodes[d].name
-            if category_of_name(name) is .Some(c) { return .Some(c) }
-            if is_git_store(tree, d) { return .Some(.Git) }
-        }
-        cur = dirs[0]
-    }
-    .None
 }

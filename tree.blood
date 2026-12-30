@@ -569,7 +569,7 @@ pub fn preview_tree(preview: ScanPreview, metric: Metric) -> Tree {
     let total_files: u64 = 0
     for i in 0..preview.entries.len() {
         let e = preview.entries[i]
-        let cat = category_of_name(e.name) ?? .Other
+        let cat = category_of_name(e.name) ?? category_of_file(e.name) ?? .Other
         let id = nodes.len()
         nodes.push(Node {
             name: e.name.clone()
