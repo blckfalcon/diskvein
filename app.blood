@@ -122,13 +122,6 @@ pub fn ScanState.preview(state: ScanState) -> ScanPreview {
     }
 }
 
-pub fn ScanState.target(state: ScanState) -> str {
-    match state {
-        .Idle { .. } => ""
-        .Scanning { target, .. } => target.clone()
-    }
-}
-
 pub fn ScanState.directory(state: ScanState) -> str {
     match state {
         .Idle { .. } => ""
@@ -1505,10 +1498,6 @@ priv fn draw_review_panel(mut v: ui.View<Msg>, s: State, w: f32, h: f32, panel_s
     }
 }
 
-priv fn input_reply(tiles: [Tile], move e: ui.InputEvent, current_hover: Option<u64>) -> ui.Reply<Msg> {
-    input_reply_in(tiles, move e, current_hover, View.identity(), tiles_area(tiles))
-}
-
 pub fn input_reply_in(
     tiles: [Tile],
     move e: ui.InputEvent,
@@ -1596,16 +1585,6 @@ pub fn pan_view(start_view: View, area: Rect, start_x: f32, start_y: f32, x: f32
         origin_y: start_view.origin_y - dy / scale
     }
     moved.clamped(area)
-}
-
-priv fn tiles_area(tiles: [Tile]) -> Rect {
-    let w: f32 = 0.0
-    let h: f32 = 0.0
-    for tile in tiles {
-        w = std.f32.max(w, tile.rect.right())
-        h = std.f32.max(h, tile.rect.bottom())
-    }
-    Rect { x: 0.0, y: 0.0, w, h }
 }
 
 pub fn label_fits(text_width: f32, tile_width: f32, tile_height: f32) -> bool {

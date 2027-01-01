@@ -308,7 +308,8 @@ test "parallel and serial scans agree across batches, dirs, and hardlinks" {
         let opts = ScanOptions.defaults()
         opts.apparent = true
         let parallel = scan(t.path(), opts)
-        let serial = scan_serial(t.path(), opts)
+        let root_meta = std.sys.Fs.lstat(t.path())?
+        let serial = scan_fs_root(t.path(), root_meta.dev, timestamp_secs(root_meta.modified.ns), opts)
         assert parallel.root_ok && serial.root_ok
         assert parallel.parallel && !serial.parallel
         assert parallel.unreadable == 0u64 && serial.unreadable == 0u64

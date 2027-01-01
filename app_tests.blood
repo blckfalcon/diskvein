@@ -709,15 +709,8 @@ test "Space marks selected, ctrl-click marks tile, marks survive zoom and cover 
         assert s.marks.is_empty()
 
         let stack = w.rect_of(ui.key("root").child("main").child("mosaic")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
-        let local = layout(s.tree, view_root_of(s), Rect { x: 0.0, y: 0.0, w: stack.w, h: stack.h }, LayoutOptions {})
-        let ev = ui.InputEvent {
-            kind: .Down { button: .Left, clicks: 1u32 }
-            x: 0.0
-            y: 0.0
-            rect: ui.Rect.zero()
-            mods: ui.Mods { ctrl: true }
-            time_ns: 0u64
-        }
+        let local_area = Rect { x: 0.0, y: 0.0, w: stack.w, h: stack.h }
+        let local = layout(s.tree, view_root_of(s), local_area, LayoutOptions {})
         let target = local[0u64]
         let mx = target.rect.x + target.rect.w * 0.5
         let my = target.rect.y + target.rect.h * 0.5
@@ -729,9 +722,8 @@ test "Space marks selected, ctrl-click marks tile, marks survive zoom and cover 
             mods: ui.Mods { ctrl: true }
             time_ns: 0u64
         }
-        let _ = ev
         assert hit_node(local, mx, my) == target.node
-        let reply = input_reply(local, mod_ev, .None)
+        let reply = input_reply_in(local, mod_ev, .None, View.identity(), local_area)
         assert reply is .Send(.Mark)
     }
 }

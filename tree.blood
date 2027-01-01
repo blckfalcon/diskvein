@@ -6,13 +6,6 @@ pub enum Kind { Dir, File, Link, Other }
 @derive(Copy, Eq, Show)
 pub enum Metric { Bytes, Files }
 
-pub fn Metric.toggled(metric: Metric) -> Metric {
-    match metric {
-        .Bytes => .Files
-        .Files => .Bytes
-    }
-}
-
 @derive(Show)
 pub struct Node {
     pub name: str
@@ -205,14 +198,6 @@ pub fn scan(path: str, options: ScanOptions) -> Tree
         }
     }
     finish_tree(path, move finished, options, true)
-}
-
-priv fn scan_serial(path: str, options: ScanOptions) -> Tree needs { std.sys.Fs } {
-    let root_meta = try { std.sys.Fs.lstat(path)? } catch {
-        std.sys.IoError { .. } => return missing_root_tree(path)
-    }
-    let modified = timestamp_secs(root_meta.modified.ns)
-    scan_fs_root(path, root_meta.dev, modified, options)
 }
 
 priv fn missing_root_tree(path: str) -> Tree {
